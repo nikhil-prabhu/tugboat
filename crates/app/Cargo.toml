@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-damascene-fonts-inter.workspace = true
 gpui-kit.workspace = true
 gpui-cn.workspace = true
 tokio.workspace = true

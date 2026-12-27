@@ -9,7 +9,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -24,8 +23,8 @@ use crate::action_bar;
 use crate::compose_groups::{Project, ProjectStatus, Row, group_rows, shown_containers};
 use crate::container_actions::{self, BULK_ACTIONS, Target, applicable, failure_message};
 use crate::container_table::{
-    Col, Filter, ROW_HEIGHT, Sort, SortColumn, created_text, is_running, or_dash, published_ports,
-    status_dot,
+    Col, Filter, ROW_HEIGHT, Sort, SortColumn, created_text, image_chip, is_running, or_dash,
+    published_ports, status_dot,
 };
 use crate::containers::{ActionsFinished, Connection, ContainersState};
 use crate::terminal_panel::TerminalPanel;
@@ -586,19 +585,12 @@ impl ContainersPage {
                     .child(short_name.unwrap_or_else(|| container.name.clone())),
             );
 
-        let image = match container.image_page.clone() {
-            // `Link` opens its `href` in the browser when clicked.
-            Some(page) => Link::new(("image", row_ix))
-                .href(page)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(div().truncate().child(container.image.clone()))
-                .into_any_element(),
-            None => div()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .child(container.image.clone())
-                .into_any_element(),
-        };
+        let image = image_chip(
+            ("image", row_ix),
+            &container.image,
+            container.image_page.clone(),
+            cx,
+        );
 
         let mono = |text: String| {
             div()

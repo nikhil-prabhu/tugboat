@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
 use gpui_kit::*;
 use tugboat_engine::{Container, ContainerState};
 
@@ -199,6 +200,50 @@ pub fn status_rank(state: ContainerState) -> u8 {
         ContainerState::Removing => 7,
         ContainerState::Unknown => 8,
     }
+}
+
+/// A container's image as a chip: bold, on a tint of the text colour. With
+/// a web page, such as Docker Hub's, it has a link icon and opens the page.
+pub fn image_chip(
+    id: impl Into<ElementId>,
+    image: &str,
+    page: Option<String>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let (tint, muted) = (theme.foreground, theme.muted_foreground);
+    let chip = h_flex()
+        .id(id)
+        .flex_none()
+        .max_w_full()
+        .min_w_0()
+        .gap_1p5()
+        .px_2()
+        .py_0p5()
+        .rounded(theme.radius)
+        .bg(tint.opacity(0.07))
+        .font_weight(FontWeight::BOLD)
+        .child(div().min_w_0().truncate().child(image.to_owned()));
+    // The chip sits in a flex row, so it is as wide as its text, not its
+    // cell: a cell is a block, which stretches its children.
+    let chip = match page {
+        Some(page) => chip
+            .cursor_pointer()
+            .hover(move |chip| chip.bg(tint.opacity(0.13)))
+            .child(
+                Icon::new(IconName::ExternalLink)
+                    .size_3()
+                    .flex_none()
+                    .text_color(muted),
+            )
+            // Keep the press from reaching the row, which would open the
+            // container's page.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| cx.open_url(&page))
+            .into_any_element(),
+        None => chip.into_any_element(),
+    };
+    h_flex().min_w_0().child(chip).into_any_element()
 }
 
 /// How tall each row is. The list is virtualised with `uniform_list`, which

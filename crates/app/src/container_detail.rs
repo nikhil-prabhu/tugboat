@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -15,7 +14,7 @@ use gpui_kit::*;
 use tugboat_engine::{Container, ContainerDetails, ContainerState};
 
 use crate::action_bar;
-use crate::container_table::status_dot;
+use crate::container_table::{image_chip, status_dot};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::notice;
 use crate::logs_view::LogsView;
@@ -200,17 +199,7 @@ impl ContainerDetail {
             .label("Containers")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(CloseDetail)));
 
-        let image = match container.image_page.clone() {
-            Some(page) => Link::new("image")
-                .href(page)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(container.image.clone())
-                .into_any_element(),
-            None => div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(container.image.clone())
-                .into_any_element(),
-        };
+        let image = image_chip("image", &container.image, container.image_page.clone(), cx);
 
         v_flex().gap_3().child(h_flex().child(back)).child(
             h_flex()

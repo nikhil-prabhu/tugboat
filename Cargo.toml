@@ -16,7 +16,6 @@ gpui-kit = "=0.8.1"
 gpui-cn = { version = "=0.9.0", features = ["ghostty", "jetbrains-mono"] }
 bollard = "0.22"
 # Inter, the interface font, under the SIL Open Font License.
-damascene-fonts-inter = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 
