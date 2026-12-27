@@ -479,7 +479,9 @@ impl ContainersPage {
                     .child(
                         div()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            // Bold for a project, regular for a container:
+                            // the weight shows what is a group.
+                            .font_weight(FontWeight::BOLD)
                             .child(project.name.clone()),
                     )
                     .child(div().truncate().text_xs().text_color(muted).child(
@@ -576,7 +578,6 @@ impl ContainersPage {
                     .id(("name", row_ix))
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
                     .when_some(short_name.clone(), |name, _| {
                         name.tooltip(move |window, cx| {
                             Tooltip::new(full_name.clone()).build(window, cx)
