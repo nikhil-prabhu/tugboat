@@ -243,7 +243,14 @@ impl ContainerDetail {
                                         .text_color(muted)
                                         .child(container.short_id().to_owned()),
                                 )
-                                .child(div().text_color(muted).child(container.status.clone())),
+                                .child(div().text_color(muted).child(container.status.clone()))
+                                .when_some(container.compose_project.clone(), |line, project| {
+                                    line.child(
+                                        div()
+                                            .text_color(muted)
+                                            .child(format!("Compose: {project}")),
+                                    )
+                                }),
                         ),
                 )
                 .child(action_bar::buttons(

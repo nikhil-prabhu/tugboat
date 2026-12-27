@@ -1,6 +1,7 @@
 //! Tugboat: GPUI views, state and the terminal adapter.
 
 mod action_bar;
+mod compose_groups;
 mod container_actions;
 mod container_detail;
 mod container_table;

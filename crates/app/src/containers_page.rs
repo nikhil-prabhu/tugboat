@@ -12,6 +12,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -20,6 +21,7 @@ use gpui_kit::*;
 use tugboat_engine::{ConnectError, Container, ContainerAction, ContainerState};
 
 use crate::action_bar;
+use crate::compose_groups::{Project, ProjectStatus, Row, group_rows, shown_containers};
 use crate::container_actions::{self, BULK_ACTIONS, Target, applicable, failure_message};
 use crate::container_table::{
     Col, Filter, ROW_HEIGHT, created_text, is_running, or_dash, published_ports, status_dot,
@@ -41,8 +43,12 @@ pub struct ContainersPage {
     /// inputs keep this in an entity so it survives re-rendering.
     search: Entity<InputState>,
     filter: Filter,
-    /// Indices into the container list of the rows shown, in order.
-    visible: Vec<usize>,
+    /// The rows shown, in order: containers, and Compose projects with
+    /// their containers under them.
+    rows: Vec<Row>,
+    /// Projects whose containers are hidden, by name. Kept while the app
+    /// runs.
+    collapsed: HashSet<String>,
     /// Ids of the checked containers. Ids, not row numbers, so a check
     /// stays on its container when rows move.
     checked: HashSet<String>,
@@ -97,7 +103,8 @@ impl ContainersPage {
             terminals,
             search,
             filter: Filter::default(),
-            visible: Vec::new(),
+            rows: Vec::new(),
+            collapsed: HashSet::new(),
             checked: HashSet::new(),
         };
         page.refresh_rows(cx);
@@ -108,21 +115,23 @@ impl ContainersPage {
     /// changes.
     fn refresh_rows(&mut self, cx: &App) {
         let containers = self.containers.read(cx).list().containers();
-        self.visible = containers
-            .iter()
-            .enumerate()
-            .filter(|(_, container)| self.filter.matches(container))
-            .map(|(ix, _)| ix)
-            .collect();
+        self.rows = group_rows(containers, &self.filter, &self.collapsed);
         // Forget checks on containers that are gone.
         let ids: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
         self.checked.retain(|id| ids.contains(id.as_str()));
     }
 
-    /// The container in visible row `row_ix`.
-    fn container<'a>(&self, row_ix: usize, cx: &'a App) -> Option<&'a Container> {
-        let ix = *self.visible.get(row_ix)?;
+    /// The container at `ix` in the list.
+    fn container<'a>(&self, ix: usize, cx: &'a App) -> Option<&'a Container> {
         self.containers.read(cx).list().containers().get(ix)
+    }
+
+    fn toggle_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(name) {
+            self.collapsed.insert(name.to_owned());
+        }
+        self.refresh_rows(cx);
+        cx.notify();
     }
 
     /// The checked containers, in list order.
@@ -147,9 +156,11 @@ impl ContainersPage {
         action_bar::request(&self.containers, action, targets, window, cx);
     }
 
+    /// The containers shown, including those of collapsed projects.
     fn visible_ids(&self, cx: &App) -> Vec<String> {
-        (0..self.visible.len())
-            .filter_map(|row_ix| self.container(row_ix, cx).map(|c| c.id.clone()))
+        shown_containers(&self.rows)
+            .into_iter()
+            .filter_map(|ix| self.container(ix, cx).map(|c| c.id.clone()))
             .collect()
     }
 
@@ -279,7 +290,7 @@ impl ContainersPage {
                 None,
                 cx,
             ),
-            Connection::Connected if self.visible.is_empty() => {
+            Connection::Connected if self.rows.is_empty() => {
                 if self.filter.is_active() {
                     notice(
                         IconName::Search,
@@ -355,7 +366,7 @@ impl ContainersPage {
         // `cx.listener` does for events.
         let rows = uniform_list(
             "containers",
-            self.visible.len(),
+            self.rows.len(),
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 let now = SystemTime::now();
                 range
@@ -379,7 +390,136 @@ impl ContainersPage {
         now: SystemTime,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let container = self.container(row_ix, cx)?.clone();
+        match self.rows.get(row_ix)?.clone() {
+            Row::Project(project) => self.render_project_row(row_ix, &project, cx),
+            Row::Container { ix, nested } => self.render_container_row(row_ix, ix, nested, now, cx),
+        }
+    }
+
+    /// A Compose project: click to show or hide its containers.
+    fn render_project_row(
+        &self,
+        row_ix: usize,
+        project: &Project,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let list = self.containers.read(cx).list().containers();
+        let status = ProjectStatus::of(project, list);
+        let targets: Vec<Target> = project
+            .members
+            .iter()
+            .filter_map(|&ix| list.get(ix))
+            .map(Target::from)
+            .collect();
+        let theme = cx.theme();
+        let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.list_hover);
+        // Green when all run, amber when some do, grey when none.
+        let dot_color = match status.running {
+            0 => theme.muted_foreground.opacity(0.5),
+            n if n == status.total => theme.success,
+            _ => theme.warning,
+        };
+
+        let ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+        let all_checked = !ids.is_empty() && ids.iter().all(|id| self.checked.contains(id));
+        let check = Checkbox::new(("check-project", row_ix))
+            .checked(all_checked)
+            .accessibility_label(format!("Select the containers of {}", project.name))
+            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                for id in &ids {
+                    if *checked {
+                        this.checked.insert(id.clone());
+                    } else {
+                        this.checked.remove(id);
+                    }
+                }
+                cx.notify();
+            }));
+
+        let name = h_flex()
+            .gap_2()
+            .child(
+                Icon::new(if project.collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .text_color(muted),
+            )
+            .child(div().flex_none().size(px(8.)).rounded_full().bg(dot_color))
+            .child(Icon::new(IconName::Layers).text_color(muted))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(project.name.clone()),
+                    )
+                    .child(div().truncate().text_xs().text_color(muted).child(
+                        match status.total {
+                            1 => "Compose · 1 container".to_owned(),
+                            n => format!("Compose · {n} containers"),
+                        },
+                    )),
+            );
+
+        let row = h_flex()
+            .id(("project", row_ix))
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px_3()
+            .border_b_1()
+            .border_color(border.opacity(0.6))
+            .hover(move |style| style.bg(hover))
+            .cursor_pointer()
+            .on_click({
+                let name = project.name.clone();
+                cx.listener(move |this, _, _, cx| this.toggle_project(&name, cx))
+            })
+            .child(
+                Col::Check
+                    .cell()
+                    .id(("check-project-cell", row_ix))
+                    .on_click(stop_click)
+                    .child(check),
+            )
+            .child(Col::Name.cell().child(name))
+            .child(Col::Id.cell())
+            .child(Col::Image.cell())
+            .child(Col::Ports.cell())
+            .child(
+                Col::Status
+                    .cell()
+                    .child(div().truncate().text_color(muted).child(status.text())),
+            )
+            .child(Col::Created.cell())
+            .child(
+                Col::Actions
+                    .cell()
+                    .id(("project-actions-cell", row_ix))
+                    .on_click(stop_click)
+                    .child(action_bar::project_buttons(
+                        row_ix,
+                        &project.name,
+                        &self.containers,
+                        targets,
+                        cx,
+                    )),
+            );
+        Some(row.into_any_element())
+    }
+
+    fn render_container_row(
+        &self,
+        row_ix: usize,
+        ix: usize,
+        nested: bool,
+        now: SystemTime,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let container = self.container(ix, cx)?.clone();
         let theme = cx.theme();
         let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.list_hover);
         let checked = self.checked.contains(&container.id);
@@ -397,28 +537,27 @@ impl ContainersPage {
                 cx.notify();
             }));
 
-        // The name, and under it the Compose project when there is one.
+        // Under its project, a container goes by its service, such as
+        // `web-1`, with its full name in a tooltip.
+        let short_name = nested.then(|| container.compose_name()).flatten();
+        let full_name = container.name.clone();
         let name = h_flex()
             .gap_3()
+            // Indented to sit under the project's name.
+            .when(nested, |name| name.pl(px(24.)))
             .child(status_dot(container.state, cx))
             .child(
-                v_flex()
+                div()
+                    .id(("name", row_ix))
                     .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(container.name.clone()),
-                    )
-                    .when_some(container.compose_project.clone(), |cell, project| {
-                        cell.child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("{project} · compose")),
-                        )
-                    }),
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when_some(short_name.clone(), |name, _| {
+                        name.tooltip(move |window, cx| {
+                            Tooltip::new(full_name.clone()).build(window, cx)
+                        })
+                    })
+                    .child(short_name.unwrap_or_else(|| container.name.clone())),
             );
 
         let image = match container.image_page.clone() {

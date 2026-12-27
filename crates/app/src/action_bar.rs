@@ -11,7 +11,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use tugboat_engine::{Container, ContainerAction, ContainerState};
 
-use crate::container_actions::{self, Target, delete_confirmation};
+use crate::compose_groups::{project_primary, project_secondary};
+use crate::container_actions::{
+    self, DeleteConfirmation, Target, applicable, delete_confirmation, project_delete_confirmation,
+};
 use crate::containers::ContainersState;
 use crate::terminal_panel::TerminalPanel;
 
@@ -27,7 +30,8 @@ pub fn request(
         return;
     }
     if action == ContainerAction::Remove {
-        confirm_delete(containers.clone(), targets, window, cx);
+        let confirmation = delete_confirmation(&targets);
+        confirm_delete(containers.clone(), confirmation, targets, window, cx);
     } else {
         containers.update(cx, |state, cx| state.perform(action, targets, cx));
     }
@@ -149,6 +153,102 @@ pub fn buttons(
         .child(delete)
 }
 
+/// A Compose project's buttons, laid out as a container's so the columns
+/// line up: the main action, an empty place for the terminal, a menu with
+/// the other actions, and delete. Each runs on the members it applies to.
+pub fn project_buttons(
+    ix: usize,
+    project: &str,
+    containers: &Entity<ContainersState>,
+    targets: Vec<Target>,
+    cx: &App,
+) -> impl IntoElement {
+    let state = containers.read(cx);
+    let busy = targets.iter().any(|t| state.pending(&t.id).is_some());
+    let slot = || div().size(px(28.)).flex_none();
+
+    let primary = match project_primary(&targets) {
+        Some(action) => {
+            let applies = applicable(action, &targets);
+            let containers = containers.clone();
+            Button::new(("project-primary", ix))
+                .ghost()
+                .small()
+                .icon(icon(action, !busy, cx))
+                .tooltip(format!("{} the project", container_actions::label(action)))
+                .loading(busy)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    request(&containers, action, applies.clone(), window, cx);
+                })
+                .into_any_element()
+        }
+        None => slot().into_any_element(),
+    };
+
+    let secondary = project_secondary(&targets);
+    let more = if secondary.is_empty() {
+        slot().into_any_element()
+    } else {
+        let containers = containers.clone();
+        let targets = targets.clone();
+        Button::new(("project-more", ix))
+            .ghost()
+            .small()
+            .icon(IconName::EllipsisVertical)
+            .tooltip("More actions")
+            .disabled(busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                secondary.iter().fold(menu, |menu, &action| {
+                    let containers = containers.clone();
+                    let applies = applicable(action, &targets);
+                    menu.item(
+                        PopupMenuItem::new(format!(
+                            "{} ({})",
+                            container_actions::label(action),
+                            applies.len()
+                        ))
+                        .icon(Icon::new(container_actions::icon(action)))
+                        .on_click(move |_, _, cx| {
+                            let applies = applies.clone();
+                            containers.update(cx, |state, cx| state.perform(action, applies, cx));
+                        }),
+                    )
+                })
+            })
+            .into_any_element()
+    };
+
+    let removable = applicable(ContainerAction::Remove, &targets);
+    let delete = Button::new(("project-delete", ix))
+        .ghost()
+        .small()
+        .icon(IconName::Trash)
+        .tooltip("Delete the project's containers")
+        .disabled(busy || removable.is_empty())
+        .on_click({
+            let containers = containers.clone();
+            let project = project.to_owned();
+            move |_, window, cx| {
+                let confirmation = project_delete_confirmation(&project, &removable);
+                confirm_delete(
+                    containers.clone(),
+                    confirmation,
+                    removable.clone(),
+                    window,
+                    cx,
+                );
+            }
+        });
+
+    h_flex()
+        .gap_1()
+        .child(primary)
+        .child(slot())
+        .child(more)
+        .child(delete)
+}
+
 /// An action's icon. Start and unpause are green and stop is red, the
 /// status colours of what they lead to, so the main buttons read at a
 /// glance; the rest stay in the text colour. A disabled button greys only
@@ -169,11 +269,11 @@ pub fn icon(action: ContainerAction, enabled: bool, cx: &App) -> Icon {
 /// Ask before deleting `targets`, naming each, then delete them.
 fn confirm_delete(
     containers: Entity<ContainersState>,
+    confirmation: DeleteConfirmation,
     targets: Vec<Target>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let confirmation = delete_confirmation(&targets);
     // The builder runs on every render of the dialog, hence the clones.
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let muted = cx.theme().muted_foreground;

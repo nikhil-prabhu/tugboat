@@ -144,6 +144,24 @@ pub fn delete_confirmation(targets: &[Target]) -> DeleteConfirmation {
     }
 }
 
+/// The confirmation for deleting a Compose project's containers. Tugboat
+/// removes only the containers: the project's networks and volumes stay.
+pub fn project_delete_confirmation(project: &str, targets: &[Target]) -> DeleteConfirmation {
+    let mut confirmation = delete_confirmation(targets);
+    confirmation.title = match targets {
+        [_] => format!("Delete the container of {project}?"),
+        _ => format!("Delete the {} containers of {project}?", targets.len()),
+    };
+    // The general note on volumes, said for a project instead.
+    confirmation.notes.pop();
+    confirmation.notes.push(format!(
+        "Only the containers are deleted: the project's networks and volumes stay, \
+         so no data is lost. `docker compose -p {project} down -v` removes those too. \
+         This cannot be undone."
+    ));
+    confirmation
+}
+
 /// The notification for an action that failed on some of its targets: a
 /// title and a message, or `None` when nothing failed.
 pub fn failure_message(
@@ -179,7 +197,10 @@ pub fn failure_message(
 mod tests {
     use tugboat_engine::{ContainerAction, ContainerState, RequestError};
 
-    use super::{Target, applicable, delete_confirmation, failure_message, primary, secondary};
+    use super::{
+        Target, applicable, delete_confirmation, failure_message, primary,
+        project_delete_confirmation, secondary,
+    };
 
     fn target(name: &str, state: ContainerState) -> Target {
         Target {
@@ -262,5 +283,19 @@ mod tests {
                 .expect("a message");
         assert_eq!(title, "Couldn't stop 1 of 5 containers");
         assert_eq!(message, "web: The container no longer exists.");
+    }
+
+    #[test]
+    fn a_project_delete_names_its_containers_and_keeps_its_data() {
+        let targets = [
+            target("shop-db-1", ContainerState::Running),
+            target("shop-web-1", ContainerState::Exited),
+        ];
+        let confirmation = project_delete_confirmation("shop", &targets);
+        assert_eq!(confirmation.title, "Delete the 2 containers of shop?");
+        assert_eq!(confirmation.names, ["shop-db-1", "shop-web-1"]);
+        assert_eq!(confirmation.notes.len(), 2);
+        assert!(confirmation.notes[0].starts_with("shop-db-1 is running"));
+        assert!(confirmation.notes[1].contains("no data is lost"));
     }
 }

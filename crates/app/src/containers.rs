@@ -309,6 +309,8 @@ mod tests {
             ports: Vec::new(),
             created: None,
             compose_project: None,
+            compose_service: None,
+            compose_number: None,
         }
     }
 

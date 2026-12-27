@@ -9,6 +9,10 @@ use bollard::models::{
 
 /// The label Docker Compose puts on every container of a project.
 pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+/// The service, within the project, a container runs.
+pub const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
+/// Which of the service's containers it is, from 1.
+pub const COMPOSE_NUMBER_LABEL: &str = "com.docker.compose.container-number";
 
 /// One container, from the engine's container list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +35,28 @@ pub struct Container {
     pub created: Option<SystemTime>,
     /// The Compose project it belongs to, if any.
     pub compose_project: Option<String>,
+    /// Its service in that project, and its number among the service's
+    /// containers.
+    pub compose_service: Option<String>,
+    pub compose_number: Option<u32>,
 }
 
 impl Container {
     /// The first 12 characters of the id, as `docker ps` shows it.
     pub fn short_id(&self) -> &str {
         self.id.get(..12).unwrap_or(&self.id)
+    }
+
+    /// Its name within its Compose project, such as `web-1`, which Compose
+    /// itself names `shop-web-1`. `None` outside a project, or without the
+    /// service label.
+    pub fn compose_name(&self) -> Option<String> {
+        self.compose_project.as_ref()?;
+        let service = self.compose_service.as_deref()?;
+        Some(match self.compose_number {
+            Some(number) => format!("{service}-{number}"),
+            None => service.to_owned(),
+        })
     }
 
     /// Map the engine's summary. Returns `None` for a summary without an id,
@@ -52,9 +72,12 @@ impl Container {
             .created
             .and_then(|seconds| u64::try_from(seconds).ok())
             .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-        let compose_project = summary
-            .labels
-            .and_then(|mut labels| labels.remove(COMPOSE_PROJECT_LABEL));
+        let mut labels = summary.labels.unwrap_or_default();
+        let compose_project = labels.remove(COMPOSE_PROJECT_LABEL);
+        let compose_service = labels.remove(COMPOSE_SERVICE_LABEL);
+        let compose_number = labels
+            .remove(COMPOSE_NUMBER_LABEL)
+            .and_then(|number| number.parse().ok());
 
         Some(Self {
             id,
@@ -75,6 +98,8 @@ impl Container {
                 .collect(),
             created,
             compose_project,
+            compose_service,
+            compose_number,
         })
     }
 }
@@ -185,10 +210,11 @@ mod tests {
                 public_port: Some(8080),
                 typ: Some(PortSummaryTypeEnum::TCP),
             }]),
-            labels: Some(HashMap::from([(
-                COMPOSE_PROJECT_LABEL.to_owned(),
-                "shop".to_owned(),
-            )])),
+            labels: Some(HashMap::from([
+                (COMPOSE_PROJECT_LABEL.to_owned(), "shop".to_owned()),
+                (COMPOSE_SERVICE_LABEL.to_owned(), "web".to_owned()),
+                (COMPOSE_NUMBER_LABEL.to_owned(), "2".to_owned()),
+            ])),
             ..Default::default()
         }
     }
@@ -205,6 +231,7 @@ mod tests {
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         );
         assert_eq!(container.compose_project.as_deref(), Some("shop"));
+        assert_eq!(container.compose_name().as_deref(), Some("web-2"));
         assert_eq!(container.short_id(), "aaaaaaaaaaaa");
     }
 

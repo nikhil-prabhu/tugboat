@@ -231,6 +231,8 @@ mod tests {
             ports: vec![port("0.0.0.0", Some(8080), 80, "tcp")],
             created: None,
             compose_project: Some("shop".to_owned()),
+            compose_service: None,
+            compose_number: None,
         }
     }
 

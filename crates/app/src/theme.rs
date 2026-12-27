@@ -114,6 +114,7 @@ mod tests {
             IconName::ArrowLeft,
             IconName::ChartLine,
             IconName::ChevronDown,
+            IconName::ChevronRight,
             IconName::CircleAlert,
             IconName::Close,
             IconName::Maximize2,
