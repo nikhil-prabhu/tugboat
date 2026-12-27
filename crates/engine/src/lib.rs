@@ -10,6 +10,10 @@ mod container;
 mod exec;
 mod image_ref;
 mod inspect;
+mod logs;
+mod stats;
+#[cfg(test)]
+mod testing;
 mod watch;
 
 pub use actions::ContainerAction;
@@ -20,4 +24,6 @@ pub use exec::{
     Shell, ShellControl, ShellError, ShellInput, ShellOutput, ShellStatus, TerminalSize,
 };
 pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
+pub use logs::{LogLine, LogStart, LogStream, LogTime};
+pub use stats::StatsSample;
 pub use watch::{WatchEvent, watch_containers};

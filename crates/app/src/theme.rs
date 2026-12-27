@@ -4,13 +4,44 @@ use std::borrow::Cow;
 
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::component::Theme;
-use gpui_kit::{App, AssetSource, Result, SharedString};
+use gpui_kit::{App, AssetSource, Hsla, Result, SharedString, rgb};
 
 /// The interface font, as the font file names its family.
 pub const UI_FONT: &str = "Inter Variable";
 /// The font for ids, ports and figures, registered by `gpui_cn::init` with
 /// its `jetbrains-mono` feature.
 pub const MONO_FONT: &str = gpui_cn::theme::fonts::JETBRAINS_MONO;
+
+/// The colours of terminal-like output, dark in either app theme: the
+/// terminal's own defaults (Ghostty's palette), which the Logs tab shares.
+pub struct ConsoleColors {
+    pub background: Hsla,
+    pub foreground: Hsla,
+    /// For timestamps and other secondary text.
+    pub muted: Hsla,
+    /// Behind search matches.
+    pub highlight: Hsla,
+    /// The mark beside stderr lines.
+    pub error: Hsla,
+}
+
+pub fn console_colors() -> ConsoleColors {
+    let colors = gpui_cn::terminal::TerminalColors::default();
+    // gpui-cn does not export its `Rgb` type, but its fields are public.
+    let hsla = |r: u8, g: u8, b: u8| -> Hsla {
+        rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into()
+    };
+    let (fg, bg) = (colors.foreground(), colors.background());
+    let foreground = hsla(fg.0, fg.1, fg.2);
+    ConsoleColors {
+        background: hsla(bg.0, bg.1, bg.2),
+        foreground,
+        muted: foreground.opacity(0.5),
+        // Amber and red that stand out on the dark background.
+        highlight: hsla(0xe5, 0xc0, 0x7b).opacity(0.45),
+        error: hsla(0xe0, 0x6c, 0x75),
+    }
+}
 
 // The icons Tugboat uses beyond the default set that `Assets` embeds. The
 // macro embeds only these SVGs, so the binary does not carry all of Lucide.

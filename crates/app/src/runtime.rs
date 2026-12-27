@@ -37,3 +37,23 @@ impl Tokio {
         cx.global::<Self>().0.clone()
     }
 }
+
+/// A Tokio task that stops when this is dropped. Tokio tasks otherwise run
+/// on after their handle is gone; a stream that follows a container would
+/// keep reading until Docker sends something.
+pub struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl AbortOnDrop {
+    pub fn spawn<F>(cx: &App, future: F) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self(Tokio::handle(cx).spawn(future).abort_handle())
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

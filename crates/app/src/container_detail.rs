@@ -18,7 +18,9 @@ use crate::action_bar;
 use crate::container_table::status_dot;
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::notice;
+use crate::logs_view::LogsView;
 use crate::runtime::Tokio;
+use crate::stats_view::StatsView;
 use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
 
@@ -48,11 +50,6 @@ impl DetailTab {
             Self::Inspect => IconName::Info,
         }
     }
-
-    /// Logs and stats come later.
-    fn is_ready(self) -> bool {
-        self == Self::Inspect
-    }
 }
 
 /// Where the Inspect tab's data stands.
@@ -73,6 +70,10 @@ pub struct ContainerDetail {
     /// drawn for a moment after it is gone.
     container: Container,
     tab: DetailTab,
+    /// The open tab's view, when it is Logs or Stats. Each streams from
+    /// Docker while it exists; switching tabs drops it, which stops that.
+    logs: Option<Entity<LogsView>>,
+    stats: Option<Entity<StatsView>>,
     inspection: Inspection,
     /// The state and status text the inspection was fetched for; a change
     /// of either fetches it again.
@@ -105,7 +106,9 @@ impl ContainerDetail {
             terminals,
             id: container.id.clone(),
             container,
-            tab: DetailTab::Inspect,
+            tab: DetailTab::Logs,
+            logs: None,
+            stats: None,
             inspection: Inspection::Loading,
             inspected_for: None,
             _inspect_task: None,
@@ -114,7 +117,23 @@ impl ContainerDetail {
             _containers: subscription,
         };
         detail.inspect(cx);
+        detail.open_tab_view(window, cx);
         detail
+    }
+
+    /// Create the open tab's view, and drop the other's.
+    fn open_tab_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (containers, id) = (self.containers.clone(), self.id.clone());
+        self.logs = (self.tab == DetailTab::Logs).then(|| {
+            self.logs.take().unwrap_or_else(|| {
+                cx.new(|cx| LogsView::new(containers.clone(), id.clone(), window, cx))
+            })
+        });
+        self.stats = (self.tab == DetailTab::Stats).then(|| {
+            self.stats
+                .take()
+                .unwrap_or_else(|| cx.new(|cx| StatsView::new(containers, id, cx)))
+        });
     }
 
     fn containers_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -161,9 +180,10 @@ impl ContainerDetail {
         }));
     }
 
-    fn select_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
-        if tab.is_ready() && tab != self.tab {
+    fn select_tab(&mut self, tab: DetailTab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab != self.tab {
             self.tab = tab;
+            self.open_tab_view(window, cx);
             cx.notify();
         }
     }
@@ -244,21 +264,14 @@ impl ContainerDetail {
         TabBar::new("detail-tabs")
             .underline()
             .selected_index(selected)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 if let Some(tab) = DetailTab::ALL.get(*ix) {
-                    this.select_tab(*tab, cx);
+                    this.select_tab(*tab, window, cx);
                 }
             }))
-            .children(DetailTab::ALL.map(|tab| {
-                Tab::new()
-                    .icon(Icon::new(tab.icon()))
-                    .label(if tab.is_ready() {
-                        tab.label().to_owned()
-                    } else {
-                        format!("{} (soon)", tab.label())
-                    })
-                    .disabled(!tab.is_ready())
-            }))
+            .children(
+                DetailTab::ALL.map(|tab| Tab::new().icon(Icon::new(tab.icon())).label(tab.label())),
+            )
     }
 
     fn render_inspect(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -476,8 +489,11 @@ impl ContainerDetail {
 
 impl Render for ContainerDetail {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Logs and Stats cannot be selected yet.
-        let body = self.render_inspect(cx);
+        let body = match (self.tab, &self.logs, &self.stats) {
+            (DetailTab::Logs, Some(logs), _) => logs.clone().into_any_element(),
+            (DetailTab::Stats, _, Some(stats)) => stats.clone().into_any_element(),
+            _ => self.render_inspect(cx),
+        };
         v_flex()
             .size_full()
             .px_8()
