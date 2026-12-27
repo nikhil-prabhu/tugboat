@@ -1,5 +1,6 @@
 //! Tugboat: GPUI views, state and the terminal adapter.
 
+mod container_actions;
 mod container_table;
 mod containers;
 mod containers_page;
@@ -50,8 +51,8 @@ fn main() {
             .detach();
 
             let options = TitleBarStyle::from_env().apply(WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1100.), px(700.)), ctx)),
-                window_min_size: Some(size(px(960.), px(540.))),
+                window_bounds: Some(WindowBounds::centered(size(px(1200.), px(760.)), ctx)),
+                window_min_size: Some(size(px(1040.), px(560.))),
                 // The Wayland app id, which compositors use to match the
                 // window to its desktop entry and icon.
                 app_id: Some("tugboat".into()),

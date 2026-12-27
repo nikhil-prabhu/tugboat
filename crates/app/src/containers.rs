@@ -1,11 +1,18 @@
 //! The live container list: the state layer between the engine and views.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc;
-use tugboat_engine::{ConnectError, Container, Endpoint, WatchEvent, watch_containers};
+use tokio::task::JoinSet;
+use tugboat_engine::{
+    ActionError, Actions, ConnectError, Container, ContainerAction, Endpoint, WatchEvent,
+    watch_containers,
+};
 
+use crate::container_actions::Target;
 use crate::runtime::Tokio;
 
 /// How the connection to the engine stands.
@@ -100,7 +107,26 @@ impl ContainerList {
 pub struct ContainersState {
     list: ContainerList,
     watcher: Option<Watcher>,
+    /// Runs lifecycle actions. Shared with the Tokio tasks that run them.
+    actions: Arc<Actions>,
+    /// The action running on each container, by id. A container has at
+    /// most one at a time; its buttons are disabled meanwhile.
+    pending: HashMap<String, ContainerAction>,
 }
+
+/// Emitted when an action, on one container or several, has finished on
+/// all of them. Successes need no message: the list shows their effect,
+/// from the engine's events.
+#[derive(Debug)]
+pub struct ActionsFinished {
+    pub action: ContainerAction,
+    pub total: usize,
+    pub failures: Vec<(Target, ActionError)>,
+}
+
+// Declares that this entity emits `ActionsFinished`, so views can
+// `subscribe` to it.
+impl EventEmitter<ActionsFinished> for ContainersState {}
 
 /// The two halves of a running watch. Dropping it stops both.
 struct Watcher {
@@ -124,6 +150,8 @@ impl ContainersState {
         let mut state = Self {
             list: ContainerList::new(),
             watcher: None,
+            actions: Arc::new(Actions::new()),
+            pending: HashMap::new(),
         };
         state.start(cx);
         state
@@ -133,9 +161,81 @@ impl ContainersState {
         &self.list
     }
 
+    /// The action running on the container with this id, if any.
+    pub fn pending(&self, id: &str) -> Option<ContainerAction> {
+        self.pending.get(id).copied()
+    }
+
     /// Reconnect now instead of waiting for the next automatic retry.
     pub fn retry(&mut self, cx: &mut Context<Self>) {
+        self.actions.reset();
         self.start(cx);
+    }
+
+    /// Do `action` to every target at once, skipping those that already
+    /// have an action running, then emit [`ActionsFinished`].
+    pub fn perform(
+        &mut self,
+        action: ContainerAction,
+        targets: Vec<Target>,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<Target> = targets
+            .into_iter()
+            .filter(|target| !self.pending.contains_key(&target.id))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for target in &targets {
+            self.pending.insert(target.id.clone(), action);
+        }
+        cx.notify();
+
+        let total = targets.len();
+        let ids: Vec<String> = targets.iter().map(|target| target.id.clone()).collect();
+        let actions = self.actions.clone();
+        // On Tokio, where bollard's requests must run: one task per
+        // container, so a slow stop does not hold up the others.
+        let engine_task = Tokio::handle(cx).spawn(async move {
+            let mut running = JoinSet::new();
+            for target in targets {
+                let actions = actions.clone();
+                running.spawn(async move {
+                    let result = actions.perform(&target.id, action).await;
+                    (target, result)
+                });
+            }
+            let mut failures = Vec::new();
+            while let Some(joined) = running.join_next().await {
+                // A task can only fail to join by panicking, which bollard
+                // does not do on its results; nothing to report then.
+                if let Ok((target, Err(error))) = joined {
+                    failures.push((target, error));
+                }
+            }
+            failures
+        });
+
+        // Back on the UI thread: wait for the Tokio task without blocking,
+        // then clear the pending marks. `detach` lets the task run to the
+        // end; it holds only a weak handle, so it cannot keep the state
+        // alive.
+        cx.spawn(async move |this, cx| {
+            let failures = engine_task.await.unwrap_or_default();
+            let _ = this.update(cx, |state, cx| {
+                for id in &ids {
+                    state.pending.remove(id);
+                }
+                cx.emit(ActionsFinished {
+                    action,
+                    total,
+                    failures,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -155,6 +255,11 @@ impl ContainersState {
         let ui_task = cx.spawn(async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let applied = this.update(cx, |state, cx| {
+                    // The next action connects afresh, to wherever the
+                    // watcher reconnects.
+                    if matches!(event, WatchEvent::Failed { .. }) {
+                        state.actions.reset();
+                    }
                     state.list.apply(event);
                     cx.notify();
                 });

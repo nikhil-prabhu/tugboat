@@ -65,10 +65,11 @@ pub enum Col {
     Ports,
     Status,
     Created,
+    Actions,
 }
 
 impl Col {
-    pub const ALL: [Col; 7] = [
+    pub const ALL: [Col; 8] = [
         Col::Check,
         Col::Name,
         Col::Id,
@@ -76,6 +77,7 @@ impl Col {
         Col::Ports,
         Col::Status,
         Col::Created,
+        Col::Actions,
     ];
 
     pub fn title(self) -> &'static str {
@@ -87,6 +89,7 @@ impl Col {
             Col::Ports => "Port(s)",
             Col::Status => "Status",
             Col::Created => "Created",
+            Col::Actions => "Actions",
         }
     }
 
@@ -97,12 +100,14 @@ impl Col {
     pub fn cell(self) -> Div {
         let (basis, grow, min) = match self {
             Col::Check => (36., 0., 36.),
-            Col::Name => (200., 3., 140.),
+            Col::Name => (200., 3., 120.),
             Col::Id => (124., 0., 112.),
-            Col::Image => (180., 3., 120.),
-            Col::Ports => (110., 1.5, 80.),
-            Col::Status => (150., 2., 100.),
+            Col::Image => (180., 3., 100.),
+            Col::Ports => (110., 1.5, 70.),
+            Col::Status => (150., 2., 80.),
             Col::Created => (90., 0., 80.),
+            // Three small icon buttons.
+            Col::Actions => (104., 0., 104.),
         };
         let cell = div()
             .flex_basis(px(basis))
