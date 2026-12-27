@@ -73,6 +73,8 @@ pub struct ConsoleColors {
     pub highlight: Hsla,
     /// The mark beside stderr lines.
     pub error: Hsla,
+    /// Behind selected text.
+    pub selection: Hsla,
 }
 
 pub fn console_colors() -> ConsoleColors {
@@ -90,6 +92,8 @@ pub fn console_colors() -> ConsoleColors {
         // Amber and red that stand out on the dark background.
         highlight: hsla(0xe5, 0xc0, 0x7b).opacity(0.45),
         error: hsla(0xe0, 0x6c, 0x75),
+        // A muted blue, distinct from the amber of matches.
+        selection: hsla(0x3e, 0x5f, 0x8a),
     }
 }
 
@@ -110,7 +114,8 @@ icon_assets!(
         Maximize2,
         Minimize2,
         Package,
-        CloudDownload
+        CloudDownload,
+        Copy
     ]
 );
 
@@ -238,6 +243,7 @@ mod tests {
             IconName::SquareTerminal,
             IconName::EllipsisVertical,
             IconName::ExternalLink,
+            IconName::Copy,
             IconName::LoaderCircle,
             IconName::Pause,
             IconName::Play,

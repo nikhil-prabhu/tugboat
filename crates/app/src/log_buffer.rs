@@ -63,6 +63,17 @@ impl LogBuffer {
         self.lines.len()
     }
 
+    /// The number of the oldest line held.
+    pub fn first_seq(&self) -> Seq {
+        self.first
+    }
+
+    /// The line numbered `seq`, if it is still held.
+    pub fn line(&self, seq: Seq) -> Option<&LogLine> {
+        self.lines
+            .get(usize::try_from(seq.checked_sub(self.first)?).ok()?)
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -97,8 +108,7 @@ impl LogBuffer {
         } else {
             *self.matches.get(row)?
         };
-        let line = self.lines.get(usize::try_from(seq - self.first).ok()?)?;
-        Some((seq, line))
+        Some((seq, self.line(seq)?))
     }
 
     /// The first row showing line `seq` or a later one, to keep the view in
