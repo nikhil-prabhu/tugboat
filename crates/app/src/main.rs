@@ -1,6 +1,7 @@
 //! Tugboat: GPUI views, state and the terminal adapter.
 
 mod action_bar;
+mod column_sort;
 mod compose_groups;
 mod container_actions;
 mod container_detail;
@@ -14,12 +15,19 @@ mod image_table;
 mod images_page;
 mod log_buffer;
 mod logs_view;
+mod network_table;
+mod networks_page;
+mod notices;
+mod page_parts;
+mod resource_actions;
 mod runtime;
 mod stats_history;
 mod stats_view;
 mod terminal_panel;
 mod terminal_tabs;
 mod theme;
+mod volume_table;
+mod volumes_page;
 mod window;
 
 use gpui_kit::*;

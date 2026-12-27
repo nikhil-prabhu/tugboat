@@ -13,8 +13,12 @@ use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{ContainersPage, OpenContainer};
 use crate::image_actions::ImageActions;
 use crate::images_page::ImagesPage;
+use crate::networks_page::NetworksPage;
+use crate::notices::Notice;
+use crate::resource_actions::ResourceActions;
 use crate::terminal_panel::{Dock, PanelRequest, TerminalPanel};
 use crate::theme::MONO_FONT;
+use crate::volumes_page::VolumesPage;
 
 /// The banner is black in light and dark mode alike.
 fn banner_background() -> Hsla {
@@ -34,6 +38,8 @@ const BANNER_HEIGHT: Pixels = px(52.);
 enum Page {
     Containers,
     Images,
+    Volumes,
+    Networks,
 }
 
 /// The root view of the main window.
@@ -48,6 +54,8 @@ pub struct TugboatWindow {
     containers: Entity<ContainersState>,
     containers_page: Entity<ContainersPage>,
     images_page: Entity<ImagesPage>,
+    volumes_page: Entity<VolumesPage>,
+    networks_page: Entity<NetworksPage>,
     page: Page,
     /// The container whose page is open in place of the list, if any.
     detail: Option<Entity<ContainerDetail>>,
@@ -77,6 +85,18 @@ impl TugboatWindow {
         let image_actions = cx.new(|_| ImageActions::new(containers.clone()));
         let images_page =
             cx.new(|cx| ImagesPage::new(containers.clone(), image_actions, window, cx));
+        // Deletes and volume sizes, shared by the Volumes and Networks pages.
+        let resource_actions = cx.new(|_| ResourceActions::new(containers.clone()));
+        cx.subscribe_in(
+            &resource_actions,
+            window,
+            |_, _, notice: &Notice, window, cx| notice.show(window, cx),
+        )
+        .detach();
+        let volumes_page =
+            cx.new(|cx| VolumesPage::new(containers.clone(), resource_actions.clone(), window, cx));
+        let networks_page =
+            cx.new(|cx| NetworksPage::new(containers.clone(), resource_actions, window, cx));
         // The layout follows the panel: shown, hidden, docked, maximised.
         cx.observe(&terminals, |_, _, cx| cx.notify()).detach();
         // The panel asks; the main window opens and closes its window.
@@ -93,9 +113,22 @@ impl TugboatWindow {
         // The banner shows the connection, so render again when it changes.
         cx.observe(&containers, |_, _, cx| cx.notify()).detach();
 
-        // A click on a row opens that container's page.
+        // A click on a row, or on a container in a volume's or network's
+        // details, opens that container's page.
         cx.subscribe_in(
             &containers_page,
+            window,
+            |this, _, OpenContainer(id), window, cx| this.open_detail(id, window, cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &volumes_page,
+            window,
+            |this, _, OpenContainer(id), window, cx| this.open_detail(id, window, cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &networks_page,
             window,
             |this, _, OpenContainer(id), window, cx| this.open_detail(id, window, cx),
         )
@@ -105,6 +138,8 @@ impl TugboatWindow {
             containers,
             containers_page,
             images_page,
+            volumes_page,
+            networks_page,
             page: Page::Containers,
             detail: None,
             terminals,
@@ -131,6 +166,19 @@ impl TugboatWindow {
         })
         .detach();
         self.detail = Some(detail);
+        cx.notify();
+    }
+
+    /// Switch to a page other than Containers, whose container page, if
+    /// open, stays open for the way back.
+    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        // The volumes are measured each time their page opens: the sizes
+        // change without events.
+        if page == Page::Volumes && self.page != Page::Volumes {
+            self.volumes_page
+                .update(cx, |volumes, cx| volumes.opened(cx));
+        }
+        self.page = page;
         cx.notify();
     }
 
@@ -304,6 +352,8 @@ impl TugboatWindow {
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let page = match (self.page, &self.detail) {
             (Page::Images, _) => self.images_page.clone().into_any_element(),
+            (Page::Volumes, _) => self.volumes_page.clone().into_any_element(),
+            (Page::Networks, _) => self.networks_page.clone().into_any_element(),
             (Page::Containers, Some(detail)) => detail.clone().into_any_element(),
             (Page::Containers, None) => self.containers_page.clone().into_any_element(),
         };
@@ -380,18 +430,6 @@ impl TugboatWindow {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Pages still to come are shown, greyed out, so the layout is settled.
-        let soon = |label: &'static str, icon: IconName| {
-            SidebarMenuItem::new(label)
-                .icon(icon)
-                .disable(true)
-                .suffix(|_, cx| {
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("soon")
-                })
-        };
         let menu = SidebarMenu::new()
             .child(
                 SidebarMenuItem::new("Containers")
@@ -408,13 +446,20 @@ impl TugboatWindow {
                 SidebarMenuItem::new("Images")
                     .icon(IconName::Package)
                     .active(self.page == Page::Images)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Images;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Images, cx))),
             )
-            .child(soon("Volumes", IconName::HardDrive))
-            .child(soon("Networks", IconName::Network));
+            .child(
+                SidebarMenuItem::new("Volumes")
+                    .icon(IconName::HardDrive)
+                    .active(self.page == Page::Volumes)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Volumes, cx))),
+            )
+            .child(
+                SidebarMenuItem::new("Networks")
+                    .icon(IconName::Network)
+                    .active(self.page == Page::Networks)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Networks, cx))),
+            );
 
         let version = div()
             .px_2()

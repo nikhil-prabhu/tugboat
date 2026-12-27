@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tugboat_engine::{Image, PruneReport, PullProgress, RequestError};
 
 use crate::containers::ContainersState;
+use crate::notices::Notice;
 use crate::runtime::{AbortOnDrop, Tokio};
 use crate::stats_history::bytes;
 
@@ -36,12 +37,6 @@ impl Pull {
     }
 }
 
-/// A result to show as a notification.
-pub enum ImageNotice {
-    Info { title: String, message: String },
-    Error { title: String, message: String },
-}
-
 pub struct ImageActions {
     containers: Entity<ContainersState>,
     /// Newest last.
@@ -51,7 +46,7 @@ pub struct ImageActions {
     pruning: bool,
 }
 
-impl EventEmitter<ImageNotice> for ImageActions {}
+impl EventEmitter<Notice> for ImageActions {}
 
 impl ImageActions {
     pub fn new(containers: Entity<ContainersState>) -> Self {
@@ -159,14 +154,14 @@ impl ImageActions {
         let notice = match result {
             Ok(summary) => {
                 pull.state = PullState::Done(summary.clone());
-                ImageNotice::Info {
+                Notice::Info {
                     title: format!("Pulled {reference}"),
                     message: summary,
                 }
             }
             Err(error) => {
                 pull.state = PullState::Failed(error.to_string());
-                ImageNotice::Error {
+                Notice::Error {
                     title: format!("Couldn't pull {reference}"),
                     message: error.to_string(),
                 }
@@ -194,7 +189,7 @@ impl ImageActions {
             let _ = this.update(cx, |this, cx| {
                 this.removing.remove(&image.id);
                 if let Err(error) = result {
-                    cx.emit(ImageNotice::Error {
+                    cx.emit(Notice::Error {
                         title: format!("Couldn't delete {}", image.name()),
                         message: error.to_string(),
                     });
@@ -228,9 +223,9 @@ impl ImageActions {
     }
 }
 
-fn prune_notice(result: Result<PruneReport, RequestError>) -> ImageNotice {
+fn prune_notice(result: Result<PruneReport, RequestError>) -> Notice {
     match result {
-        Ok(PruneReport { deleted, reclaimed }) => ImageNotice::Info {
+        Ok(PruneReport { deleted, reclaimed }) => Notice::Info {
             title: match deleted {
                 0 => "No dangling images to remove".to_owned(),
                 1 => "Removed 1 dangling image".to_owned(),
@@ -238,7 +233,7 @@ fn prune_notice(result: Result<PruneReport, RequestError>) -> ImageNotice {
             },
             message: format!("{} freed.", bytes(reclaimed as f64)),
         },
-        Err(error) => ImageNotice::Error {
+        Err(error) => Notice::Error {
             title: "Couldn't remove the dangling images".to_owned(),
             message: error.to_string(),
         },

@@ -12,20 +12,27 @@ mod image_ref;
 mod images;
 mod inspect;
 mod logs;
+mod networks;
 mod stats;
 #[cfg(test)]
 mod testing;
+mod timestamp;
+mod volumes;
 mod watch;
 
 pub use actions::ContainerAction;
 pub use client::{Client, RequestError};
 pub use connect::{ConnectError, Endpoint, Engine};
-pub use container::{COMPOSE_PROJECT_LABEL, Container, ContainerState, PortMapping};
+pub use container::{
+    COMPOSE_PROJECT_LABEL, Container, ContainerState, NetworkAttachment, PortMapping, VolumeMount,
+};
 pub use exec::{
     Shell, ShellControl, ShellError, ShellInput, ShellOutput, ShellStatus, TerminalSize,
 };
 pub use images::{Image, PruneReport, PullProgress};
 pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
 pub use logs::{LogLine, LogStart, LogStream, LogTime};
+pub use networks::Network;
 pub use stats::StatsSample;
+pub use volumes::Volume;
 pub use watch::{WatchEvent, watch_containers};

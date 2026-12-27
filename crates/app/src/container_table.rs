@@ -359,6 +359,8 @@ mod tests {
             compose_project: Some("shop".to_owned()),
             compose_service: None,
             compose_number: None,
+            volumes: Vec::new(),
+            networks: Vec::new(),
         }
     }
 

@@ -1,4 +1,5 @@
-//! A live container list, kept up to date from the engine's event stream.
+//! Live lists of containers, images, volumes and networks, kept up to date
+//! from the engine's event stream.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
@@ -12,6 +13,8 @@ use crate::connect::{ConnectError, Endpoint, Engine, classify};
 use crate::container::Container;
 use crate::image_ref::{self, ImageOrigin};
 use crate::images::{Image, images_from};
+use crate::networks::{self, Network};
+use crate::volumes::{self, Volume};
 
 /// What [`watch_containers`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,11 @@ pub enum WatchEvent {
     /// The images, all of them: sent after `Connected` and whenever they
     /// change.
     Images(Vec<Image>),
+    /// The volumes, all of them, sorted by name: sent after `Connected` and
+    /// whenever one is created or removed.
+    Volumes(Vec<Volume>),
+    /// The networks, likewise.
+    Networks(Vec<Network>),
     /// The engine cannot be reached. The watcher tries again after
     /// `retry_in`. `endpoint` is `None` when it could not even be resolved.
     Failed {
@@ -37,10 +45,11 @@ pub enum WatchEvent {
     },
 }
 
-/// Watch the engine's containers and report every change on `events`.
+/// Watch the engine's containers, images, volumes and networks, and report
+/// every change on `events`.
 ///
-/// It sends [`WatchEvent::Connected`] with the full list first, then one
-/// event per change, taken from the engine's event stream; it never polls.
+/// It sends [`WatchEvent::Connected`] with the full container list first,
+/// then the other lists, then one event per change, taken from the engine's event stream; it never polls.
 /// When the connection fails or drops, it reports [`WatchEvent::Failed`] and
 /// keeps retrying with backoff, resolving the endpoint again each time so a
 /// changed `DOCKER_CONTEXT` or a started engine is picked up. After a
@@ -82,111 +91,158 @@ enum SessionEnd {
     Failed(ConnectError),
 }
 
-/// One connection: the full list, then events until the stream ends.
+/// One connection: the full lists, then events until the stream ends.
 async fn session(
     endpoint: Endpoint,
     events: &mpsc::Sender<WatchEvent>,
     backoff: &mut Backoff,
 ) -> SessionEnd {
-    let engine = match Engine::connect(endpoint.clone()).await {
-        Ok(engine) => engine,
-        Err(error) => return SessionEnd::Failed(error),
-    };
+    match watch_session(endpoint, events, backoff).await {
+        Ok(()) => SessionEnd::StreamEnded,
+        Err(end) => end,
+    }
+}
 
-    // Ask for events from slightly before the list is taken, so a change
+/// Send one event; a closed channel ends the session.
+async fn send(events: &mpsc::Sender<WatchEvent>, event: WatchEvent) -> Result<(), SessionEnd> {
+    events
+        .send(event)
+        .await
+        .map_err(|_| SessionEnd::ReceiverGone)
+}
+
+fn failed(error: &bollard::errors::Error) -> SessionEnd {
+    SessionEnd::Failed(classify(error))
+}
+
+/// [`session`], with every early end as an `Err`, so `?` can return it.
+async fn watch_session(
+    endpoint: Endpoint,
+    events: &mpsc::Sender<WatchEvent>,
+    backoff: &mut Backoff,
+) -> Result<(), SessionEnd> {
+    let engine = Engine::connect(endpoint.clone())
+        .await
+        .map_err(SessionEnd::Failed)?;
+
+    // Ask for events from slightly before the lists are taken, so a change
     // between the two is not missed. Replaying an event is harmless: every
-    // event only makes us fetch that container's current state again.
+    // event only makes us fetch the current state again.
     let since = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|now| now.as_secs().saturating_sub(1))
         .unwrap_or(0)
         .to_string();
 
-    let mut images = match ImageIndex::load(&engine).await {
-        Ok(images) => images,
-        Err(error) => return SessionEnd::Failed(error),
-    };
-    let mut containers = match list(&engine, None).await {
-        Ok(containers) => containers,
-        Err(error) => return SessionEnd::Failed(error),
-    };
+    let mut images = ImageIndex::load(&engine)
+        .await
+        .map_err(SessionEnd::Failed)?;
+    let mut containers = list(&engine, None).await.map_err(SessionEnd::Failed)?;
     for container in &mut containers {
         container.image_page = images.page_for(container);
     }
-    let connected = WatchEvent::Connected {
-        endpoint,
-        containers,
-    };
-    if events.send(connected).await.is_err()
-        || events
-            .send(WatchEvent::Images(images.images.clone()))
-            .await
-            .is_err()
-    {
-        return SessionEnd::ReceiverGone;
-    }
+    let volumes = volumes::list(&engine).await.map_err(|e| failed(&e))?;
+    let networks = networks::list(&engine).await.map_err(|e| failed(&e))?;
+    send(
+        events,
+        WatchEvent::Connected {
+            endpoint,
+            containers,
+        },
+    )
+    .await?;
+    send(events, WatchEvent::Images(images.images.clone())).await?;
+    send(events, WatchEvent::Volumes(volumes)).await?;
+    send(events, WatchEvent::Networks(networks)).await?;
     backoff.reset();
 
     let options = EventsOptions {
         since: Some(since),
         filters: Some(HashMap::from([(
             "type".to_owned(),
-            vec!["container".to_owned(), "image".to_owned()],
+            ["container", "image", "volume", "network"]
+                .map(str::to_owned)
+                .to_vec(),
         )])),
         ..Default::default()
     };
     let mut stream = engine.docker.events(Some(options));
     while let Some(message) = stream.next().await {
-        let message = match message {
-            Ok(message) => message,
-            Err(error) => return SessionEnd::Failed(classify(&error)),
-        };
-        // A pulled, built, tagged or removed image can change where an
-        // image came from; containers pick that up on their next change.
-        if message.typ == Some(EventMessageTypeEnum::IMAGE) {
-            match ImageIndex::load(&engine).await {
-                Ok(loaded) => images = loaded,
-                Err(error) => return SessionEnd::Failed(error),
+        let message = message.map_err(|e| failed(&e))?;
+        let action = message.action.as_deref().unwrap_or_default();
+        let actor = message.actor.unwrap_or_default();
+        // For a network's connect or disconnect: which network, and whether
+        // the container joined it.
+        let mut membership: Option<(String, bool)> = None;
+        let container_id = match message.typ {
+            // A pulled, built, tagged or removed image can change where an
+            // image came from; containers pick that up on their next change.
+            Some(EventMessageTypeEnum::IMAGE) => {
+                images = ImageIndex::load(&engine)
+                    .await
+                    .map_err(SessionEnd::Failed)?;
+                send(events, WatchEvent::Images(images.images.clone())).await?;
+                continue;
             }
-            if events
-                .send(WatchEvent::Images(images.images.clone()))
+            // Mounts and unmounts, on every container start and stop, change
+            // nothing the list shows.
+            Some(EventMessageTypeEnum::VOLUME) => {
+                if matches!(action, "create" | "destroy" | "prune") {
+                    let volumes = volumes::list(&engine).await.map_err(|e| failed(&e))?;
+                    send(events, WatchEvent::Volumes(volumes)).await?;
+                }
+                continue;
+            }
+            // A container joining or leaving a network changes that
+            // container, which has no event of its own for it. (A stopped
+            // container that joins one gets no event at all until it
+            // starts; until then its row shows the old networks.)
+            Some(EventMessageTypeEnum::NETWORK) => match action {
+                "connect" | "disconnect" => {
+                    let container = actor.attributes.and_then(|mut a| a.remove("container"));
+                    let (Some(container), Some(network)) = (container, actor.id) else {
+                        continue;
+                    };
+                    membership = Some((network, action == "connect"));
+                    container
+                }
+                "create" | "destroy" | "remove" | "prune" => {
+                    let networks = networks::list(&engine).await.map_err(|e| failed(&e))?;
+                    send(events, WatchEvent::Networks(networks)).await?;
+                    continue;
+                }
+                _ => continue,
+            },
+            _ => match actor.id {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        let fetched = match &membership {
+            Some((network, joined)) => fetch_member(&engine, &container_id, network, *joined)
                 .await
-                .is_err()
-            {
-                return SessionEnd::ReceiverGone;
-            }
-            continue;
-        }
-        let Some(id) = message.actor.and_then(|actor| actor.id) else {
-            continue;
+                .map_err(SessionEnd::Failed)?,
+            None => fetch(&engine, &container_id)
+                .await
+                .map_err(SessionEnd::Failed)?,
         };
-        let update = match fetch(&engine, &id).await {
-            Ok(Some(mut container)) => {
+        let update = match fetched {
+            Some(mut container) => {
                 // A container of an image we have not seen: list images again.
                 if !images.knows(&container) {
-                    match ImageIndex::load(&engine).await {
-                        Ok(loaded) => images = loaded,
-                        Err(error) => return SessionEnd::Failed(error),
-                    }
-                    if events
-                        .send(WatchEvent::Images(images.images.clone()))
+                    images = ImageIndex::load(&engine)
                         .await
-                        .is_err()
-                    {
-                        return SessionEnd::ReceiverGone;
-                    }
+                        .map_err(SessionEnd::Failed)?;
+                    send(events, WatchEvent::Images(images.images.clone())).await?;
                 }
                 container.image_page = images.page_for(&container);
                 WatchEvent::Upsert(container)
             }
-            Ok(None) => WatchEvent::Removed(id),
-            Err(error) => return SessionEnd::Failed(error),
+            None => WatchEvent::Removed(container_id),
         };
-        if events.send(update).await.is_err() {
-            return SessionEnd::ReceiverGone;
-        }
+        send(events, update).await?;
     }
-    SessionEnd::StreamEnded
+    Ok(())
 }
 
 /// All containers, stopped ones included; with `id`, only that one.
@@ -214,6 +270,34 @@ async fn fetch(engine: &Engine, id: &str) -> Result<Option<Container>, ConnectEr
         .await?
         .into_iter()
         .find(|container| container.id == id))
+}
+
+/// The container after it joined or left `network`, by id. The engine
+/// sends the event a moment before its container list shows the change, so
+/// fetch again, briefly, until it does; after half a second, take what the
+/// list says.
+async fn fetch_member(
+    engine: &Engine,
+    id: &str,
+    network: &str,
+    joined: bool,
+) -> Result<Option<Container>, ConnectError> {
+    let mut container = fetch(engine, id).await?;
+    for _ in 0..10 {
+        let Some(found) = &container else {
+            break;
+        };
+        let member = found
+            .networks
+            .iter()
+            .any(|attachment| attachment.network_id.as_deref() == Some(network));
+        if member == joined {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        container = fetch(engine, id).await?;
+    }
+    Ok(container)
 }
 
 /// The engine's images: which exist, and where each came from.
@@ -378,6 +462,103 @@ mod tests {
 
         wait_for(&mut receiver, |event| match event {
             WatchEvent::Removed(removed) if removed == id => Some(()),
+            _ => None,
+        })
+        .await;
+
+        watcher.abort();
+    }
+
+    /// Needs a running engine and `alpine:latest`. Creates a labelled
+    /// volume, network and running container, joins the container to the
+    /// network, and removes all three.
+    #[tokio::test]
+    #[ignore = "needs a running Docker Engine"]
+    async fn reports_volumes_networks_and_a_joined_container() {
+        use bollard::models::{NetworkConnectRequest, NetworkCreateRequest, VolumeCreateRequest};
+
+        let engine = crate::testing::engine().await;
+        let labels = || Some(HashMap::from([(TEST_LABEL.to_owned(), "true".to_owned())]));
+        let name = format!("tugboat-test-watch-{}", std::process::id());
+
+        let (sender, mut receiver) = mpsc::channel(64);
+        let watcher = tokio::spawn(watch_containers(sender));
+        wait_for(&mut receiver, |event| {
+            matches!(event, WatchEvent::Networks(_)).then_some(())
+        })
+        .await;
+
+        engine
+            .docker
+            .create_volume(VolumeCreateRequest {
+                name: Some(name.clone()),
+                labels: labels(),
+                ..Default::default()
+            })
+            .await
+            .expect("create a test volume");
+        wait_for(&mut receiver, |event| match event {
+            WatchEvent::Volumes(volumes) if volumes.iter().any(|v| v.name == name) => Some(()),
+            _ => None,
+        })
+        .await;
+
+        let network = engine
+            .docker
+            .create_network(NetworkCreateRequest {
+                name: name.clone(),
+                labels: labels(),
+                ..Default::default()
+            })
+            .await
+            .expect("create a test network")
+            .id;
+        wait_for(&mut receiver, |event| match event {
+            WatchEvent::Networks(networks) if networks.iter().any(|n| n.id == network) => Some(()),
+            _ => None,
+        })
+        .await;
+
+        // Running: a stopped container that joins a network gets no event
+        // until it starts.
+        let container = crate::testing::running(&engine, "sleep 60").await;
+        engine
+            .docker
+            .connect_network(
+                &network,
+                NetworkConnectRequest {
+                    container: container.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("join the network");
+        wait_for(&mut receiver, |event| match event {
+            WatchEvent::Upsert(c)
+                if c.id == container
+                    && c.networks
+                        .iter()
+                        .any(|a| a.network_id.as_deref() == Some(network.as_str())) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+        crate::testing::remove(&engine, &container).await;
+        let removed_network = engine.docker.remove_network(&network).await;
+        let removed_volume = engine
+            .docker
+            .remove_volume(
+                &name,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+        removed_network.expect("remove the test network");
+        removed_volume.expect("remove the test volume");
+        wait_for(&mut receiver, |event| match event {
+            WatchEvent::Volumes(volumes) if !volumes.iter().any(|v| v.name == name) => Some(()),
             _ => None,
         })
         .await;

@@ -741,7 +741,7 @@ impl Render for ContainersPage {
 /// A click handler that keeps the click from reaching the row, which would
 /// open the container's page. Clicks bubble from the innermost element out,
 /// so this runs after the buttons inside the cell.
-fn stop_click(_: &ClickEvent, _: &mut Window, cx: &mut App) {
+pub(crate) fn stop_click(_: &ClickEvent, _: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 

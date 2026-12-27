@@ -256,6 +256,8 @@ mod tests {
             compose_project: project.map(str::to_owned),
             compose_service: None,
             compose_number: None,
+            volumes: Vec::new(),
+            networks: Vec::new(),
         }
     }
 

@@ -8,7 +8,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -22,9 +21,11 @@ use tugboat_engine::Image;
 use crate::container_table::{ROW_HEIGHT, age_text, image_chip};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{describe_failure, notice};
-use crate::image_actions::{ImageActions, ImageNotice, PullState};
+use crate::image_actions::{ImageActions, PullState};
 use crate::image_table::{ImageFilter, ImageSort, ImageSortColumn, image_rows, totals};
 use crate::log_buffer::thousands;
+use crate::notices::Notice;
+use crate::page_parts::{containers_text, page_heading, sort_title, table_header};
 use crate::stats_history::bytes;
 use crate::theme::MONO_FONT;
 
@@ -128,21 +129,9 @@ impl ImagesPage {
         })
         .detach();
         // Results of pulls, deletes and the prune, as notifications.
-        cx.subscribe_in(
-            &actions,
-            window,
-            |_, _, notice: &ImageNotice, window, cx| {
-                let notification = match notice {
-                    ImageNotice::Info { title, message } => {
-                        Notification::success(message.clone()).title(title.clone())
-                    }
-                    ImageNotice::Error { title, message } => {
-                        Notification::error(message.clone()).title(title.clone())
-                    }
-                };
-                window.push_notification(notification, cx);
-            },
-        )
+        cx.subscribe_in(&actions, window, |_, _, notice: &Notice, window, cx| {
+            notice.show(window, cx)
+        })
         .detach();
 
         let mut page = Self {
@@ -180,50 +169,17 @@ impl ImagesPage {
     }
 
     fn render_heading(&self, cx: &App) -> impl IntoElement {
-        let theme = cx.theme();
         let totals = totals(self.containers.read(cx).list().images());
-        let figure = |value: String, label: &'static str| {
-            h_flex()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(value),
-                )
-                .child(div().text_color(theme.muted_foreground).child(label))
-        };
-        h_flex()
-            .items_end()
-            .justify_between()
-            .gap_6()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_3xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Images"),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child("Every image on this engine, updated as it changes."),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(figure(thousands(totals.count), "images"))
-                    .child(figure(bytes(totals.size as f64), "in all"))
-                    .child(figure(thousands(totals.dangling), "dangling")),
-            )
+        page_heading(
+            "Images",
+            "Every image on this engine, updated as it changes.",
+            vec![
+                (thousands(totals.count), "images"),
+                (bytes(totals.size as f64), "in all"),
+                (thousands(totals.dangling), "dangling"),
+            ],
+            cx,
+        )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -310,44 +266,27 @@ impl ImagesPage {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, foreground) = (theme.border, theme.muted_foreground, theme.foreground);
-        let header = h_flex()
-            .flex_none()
-            .h(px(40.))
-            .px_3()
-            .border_b_1()
-            .border_color(border)
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(muted)
-            .children(ImageCol::ALL.map(|col| {
-                let cell = col.cell();
-                let Some(column) = col.sort() else {
-                    return cell.child(col.title());
-                };
-                let active = self.sort.column == column;
-                let arrow = if self.sort.descending {
-                    IconName::ArrowDown
-                } else {
-                    IconName::ArrowUp
-                };
-                cell.child(
-                    h_flex()
-                        .id(("image-sort", col as usize))
-                        .gap_1()
-                        .cursor_pointer()
-                        .hover(|title| title.text_color(foreground))
-                        .when(active, |title| title.text_color(foreground))
-                        .child(col.title())
-                        .when(active, |title| title.child(Icon::new(arrow).size_3p5()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sort = this.sort.clicked(column);
-                            this.refresh_rows(cx);
-                            cx.notify();
-                        })),
+        let header = table_header(cx).children(ImageCol::ALL.map(|col| {
+            let cell = col.cell();
+            let Some(column) = col.sort() else {
+                return cell.child(col.title());
+            };
+            let active = self.sort.column == column;
+            cell.child(
+                sort_title(
+                    ("image-sort", col as usize),
+                    col.title(),
+                    active,
+                    self.sort.descending,
+                    cx,
                 )
-            }));
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sort = this.sort.clicked(column);
+                    this.refresh_rows(cx);
+                    cx.notify();
+                })),
+            )
+        }));
 
         let rows = uniform_list(
             "images",
@@ -419,8 +358,7 @@ impl ImagesPage {
         };
         let use_text = match in_use {
             0 => "Unused".to_owned(),
-            1 => "1 container".to_owned(),
-            n => format!("{n} containers"),
+            n => containers_text(n),
         };
 
         let pull_again = image.tags.first().cloned().map(|tag| {

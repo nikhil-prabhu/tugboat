@@ -8,6 +8,7 @@ use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
 
 use crate::client::{Client, RequestError};
+use crate::timestamp::days_from_civil;
 
 /// Which output a line came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,17 +65,6 @@ impl LogTime {
         let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
         Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
     }
-}
-
-/// Days from 1970-01-01 to a date, by Howard Hinnant's algorithm.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 /// One line of a container's output.

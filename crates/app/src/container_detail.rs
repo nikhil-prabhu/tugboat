@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -18,6 +17,7 @@ use crate::container_table::{image_chip, status_dot};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::notice;
 use crate::logs_view::LogsView;
+use crate::page_parts::{detail_row, detail_section, detail_value, pair_rows};
 use crate::runtime::Tokio;
 use crate::stats_view::StatsView;
 use crate::terminal_panel::TerminalPanel;
@@ -285,48 +285,9 @@ impl ContainerDetail {
             }
             Inspection::Loaded(details) => details,
         };
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-
-        let value = |id: String, text: String| -> AnyElement {
-            div()
-                .min_w_0()
-                .font_family(MONO_FONT)
-                .text_sm()
-                .child(SelectableText::new(SharedString::from(id), text))
-                .into_any_element()
-        };
-        let row = |key: SharedString, value: AnyElement| {
-            h_flex()
-                .items_start()
-                .gap_4()
-                .py_1()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(200.))
-                        .truncate()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(key),
-                )
-                .child(div().flex_1().min_w_0().child(value))
-        };
-        let section = |title: &'static str, rows: Vec<AnyElement>| {
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .pb_1()
-                        .child(title),
-                )
-                .when(rows.is_empty(), |section| {
-                    section.child(div().text_sm().text_color(muted).child("None"))
-                })
-                .children(rows)
-        };
+        let value = detail_value;
+        let row = |key: SharedString, value: AnyElement| detail_row(key, value, cx);
+        let section = |title, rows| detail_section(title, rows, cx);
 
         let overview: Vec<AnyElement> = [
             ("ID", Some(details.id.clone())),
@@ -350,7 +311,7 @@ impl ContainerDetail {
         .into_iter()
         .filter_map(|(key, text)| {
             let text = text.filter(|text| !text.is_empty())?;
-            Some(row(key.into(), value(format!("overview:{key}"), text)).into_any_element())
+            Some(row(key.into(), value(format!("overview:{key}"), text)))
         })
         .collect();
 
@@ -367,7 +328,6 @@ impl ContainerDetail {
                     port.port.clone().into(),
                     value(format!("port:{}", port.port), published),
                 )
-                .into_any_element()
             })
             .collect();
 
@@ -387,7 +347,6 @@ impl ContainerDetail {
                         format!("{} {} · {mode}", mount.kind, mount.source),
                     ),
                 )
-                .into_any_element()
             })
             .collect();
 
@@ -409,7 +368,6 @@ impl ContainerDetail {
                     network.name.clone().into(),
                     value(format!("network:{}", network.name), parts.join(" · ")),
                 )
-                .into_any_element()
             })
             .collect();
 
@@ -448,21 +406,11 @@ impl ContainerDetail {
                             })),
                     );
                 }
-                row(key.clone().into(), line.into_any_element()).into_any_element()
+                row(key.clone().into(), line.into_any_element())
             })
             .collect();
 
-        let labels = details
-            .labels
-            .iter()
-            .map(|(key, text)| {
-                row(
-                    key.clone().into(),
-                    value(format!("label:{key}"), text.clone()),
-                )
-                .into_any_element()
-            })
-            .collect();
+        let labels = pair_rows("label", &details.labels, cx);
 
         div()
             .id("inspect")

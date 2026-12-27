@@ -8,8 +8,8 @@ use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tugboat_engine::{
-    Client, ConnectError, Container, ContainerAction, Endpoint, Image, RequestError, WatchEvent,
-    watch_containers,
+    Client, ConnectError, Container, ContainerAction, Endpoint, Image, Network, RequestError,
+    Volume, WatchEvent, watch_containers,
 };
 
 use crate::container_actions::Target;
@@ -35,8 +35,11 @@ pub struct ContainerList {
     connection: Connection,
     /// Sorted by name.
     containers: Vec<Container>,
-    /// The engine's images, from the same watch.
+    /// The engine's images, volumes and networks, from the same watch.
+    /// Volumes and networks come sorted by name.
     images: Vec<Image>,
+    volumes: Vec<Volume>,
+    networks: Vec<Network>,
 }
 
 impl ContainerList {
@@ -46,6 +49,8 @@ impl ContainerList {
             connection: Connection::Connecting,
             containers: Vec::new(),
             images: Vec::new(),
+            volumes: Vec::new(),
+            networks: Vec::new(),
         }
     }
 
@@ -63,6 +68,36 @@ impl ContainerList {
 
     pub fn images(&self) -> &[Image] {
         &self.images
+    }
+
+    pub fn volumes(&self) -> &[Volume] {
+        &self.volumes
+    }
+
+    pub fn networks(&self) -> &[Network] {
+        &self.networks
+    }
+
+    /// The containers, running or not, that mount the volume with this name.
+    pub fn volume_users(&self, name: &str) -> impl Iterator<Item = &Container> {
+        self.containers
+            .iter()
+            .filter(move |c| c.volumes.iter().any(|mount| mount.volume == name))
+    }
+
+    /// The containers attached to the network, running or not.
+    pub fn network_members<'a>(
+        &'a self,
+        network: &'a Network,
+    ) -> impl Iterator<Item = &'a Container> {
+        self.containers.iter().filter(|c| {
+            c.networks
+                .iter()
+                .any(|attachment| match &attachment.network_id {
+                    Some(id) => *id == network.id,
+                    None => attachment.network == network.name,
+                })
+        })
     }
 
     /// How many containers, running or not, use the image with this id.
@@ -94,6 +129,8 @@ impl ContainerList {
             }
             WatchEvent::Removed(id) => self.containers.retain(|c| c.id != id),
             WatchEvent::Images(images) => self.images = images,
+            WatchEvent::Volumes(volumes) => self.volumes = volumes,
+            WatchEvent::Networks(networks) => self.networks = networks,
             WatchEvent::Failed {
                 endpoint,
                 error,
@@ -107,6 +144,8 @@ impl ContainerList {
                 // reconnect sends a full one, so do not show the old rows.
                 self.containers.clear();
                 self.images.clear();
+                self.volumes.clear();
+                self.networks.clear();
             }
         }
     }
@@ -312,7 +351,7 @@ mod tests {
     use tugboat_engine::ContainerState;
 
     use super::{Connection, ContainerList};
-    use tugboat_engine::{ConnectError, Container, Endpoint, WatchEvent};
+    use tugboat_engine::{ConnectError, Container, Endpoint, Network, WatchEvent};
 
     fn container(id: &str, name: &str) -> Container {
         Container {
@@ -328,6 +367,8 @@ mod tests {
             compose_project: None,
             compose_service: None,
             compose_number: None,
+            volumes: Vec::new(),
+            networks: Vec::new(),
         }
     }
 
@@ -385,6 +426,58 @@ mod tests {
             retry_in: std::time::Duration::from_secs(1),
         });
         assert!(list.images().is_empty());
+    }
+
+    #[test]
+    fn finds_the_containers_of_a_volume_and_a_network() {
+        use tugboat_engine::{NetworkAttachment, VolumeMount};
+
+        let mut web = container("1", "web");
+        web.volumes.push(VolumeMount {
+            volume: "data".to_owned(),
+            destination: "/data".to_owned(),
+            read_only: false,
+        });
+        web.networks.push(NetworkAttachment {
+            network_id: Some("n1".to_owned()),
+            network: "renamed".to_owned(),
+            ip_address: None,
+        });
+        let mut db = container("2", "db");
+        db.networks.push(NetworkAttachment {
+            network_id: None,
+            network: "shop".to_owned(),
+            ip_address: None,
+        });
+        let mut list = ContainerList::new();
+        list.apply(WatchEvent::Connected {
+            endpoint: endpoint(),
+            containers: vec![web, db],
+        });
+        let network = Network {
+            id: "n1".to_owned(),
+            name: "shop".to_owned(),
+            driver: "bridge".to_owned(),
+            scope: "local".to_owned(),
+            created: None,
+            subnets: Vec::new(),
+            gateways: Vec::new(),
+            internal: false,
+            attachable: false,
+            labels: Vec::new(),
+            options: Vec::new(),
+            compose_project: None,
+        };
+        let names = |found: Vec<&Container>| -> Vec<String> {
+            found.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names(list.volume_users("data").collect()), ["web"]);
+        assert!(list.volume_users("other").next().is_none());
+        // By id where the container has one, else by name.
+        assert_eq!(
+            names(list.network_members(&network).collect()),
+            ["db", "web"]
+        );
     }
 
     #[test]

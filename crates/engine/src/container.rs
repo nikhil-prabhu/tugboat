@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use bollard::models::{
-    ContainerSummary, ContainerSummaryStateEnum, PortSummary, PortSummaryTypeEnum,
+    ContainerSummary, ContainerSummaryStateEnum, MountPoint, PortSummary, PortSummaryTypeEnum,
 };
 
 /// The label Docker Compose puts on every container of a project.
@@ -39,6 +39,44 @@ pub struct Container {
     /// containers.
     pub compose_service: Option<String>,
     pub compose_number: Option<u32>,
+    /// The volumes it mounts, in the engine's order.
+    pub volumes: Vec<VolumeMount>,
+    /// The networks it is attached to, sorted by name.
+    pub networks: Vec<NetworkAttachment>,
+}
+
+/// A volume mounted into a container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeMount {
+    /// The volume's name.
+    pub volume: String,
+    /// The path inside the container.
+    pub destination: String,
+    pub read_only: bool,
+}
+
+impl VolumeMount {
+    /// Only mounts of volumes: not bind mounts, tmpfs and the like.
+    fn from_mount(mount: MountPoint) -> Option<Self> {
+        if mount.typ.as_deref() != Some("volume") {
+            return None;
+        }
+        Some(Self {
+            volume: mount.name.filter(|name| !name.is_empty())?,
+            destination: mount.destination.unwrap_or_default(),
+            read_only: mount.rw == Some(false),
+        })
+    }
+}
+
+/// A container's place on a network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAttachment {
+    /// The network's id, when the engine gave one. A container sharing
+    /// another's network stack has none.
+    pub network_id: Option<String>,
+    pub network: String,
+    pub ip_address: Option<String>,
 }
 
 impl Container {
@@ -78,6 +116,24 @@ impl Container {
         let compose_number = labels
             .remove(COMPOSE_NUMBER_LABEL)
             .and_then(|number| number.parse().ok());
+        let volumes = summary
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(VolumeMount::from_mount)
+            .collect();
+        let mut networks: Vec<NetworkAttachment> = summary
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(network, endpoint)| NetworkAttachment {
+                network,
+                network_id: endpoint.network_id.filter(|id| !id.is_empty()),
+                ip_address: endpoint.ip_address.filter(|ip| !ip.is_empty()),
+            })
+            .collect();
+        networks.sort_by(|a, b| a.network.cmp(&b.network));
 
         Some(Self {
             id,
@@ -100,6 +156,8 @@ impl Container {
             compose_project,
             compose_service,
             compose_number,
+            volumes,
+            networks,
         })
     }
 }
@@ -195,6 +253,8 @@ impl fmt::Display for PortMapping {
 mod tests {
     use std::collections::HashMap;
 
+    use bollard::models::{ContainerSummaryNetworkSettings, EndpointSettings};
+
     use super::*;
 
     fn summary() -> ContainerSummary {
@@ -215,6 +275,31 @@ mod tests {
                 (COMPOSE_SERVICE_LABEL.to_owned(), "web".to_owned()),
                 (COMPOSE_NUMBER_LABEL.to_owned(), "2".to_owned()),
             ])),
+            mounts: Some(vec![
+                MountPoint {
+                    typ: Some("volume".to_owned()),
+                    name: Some("shop_data".to_owned()),
+                    destination: Some("/data".to_owned()),
+                    rw: Some(false),
+                    ..Default::default()
+                },
+                MountPoint {
+                    typ: Some("bind".to_owned()),
+                    source: Some("/srv".to_owned()),
+                    destination: Some("/srv".to_owned()),
+                    ..Default::default()
+                },
+            ]),
+            network_settings: Some(ContainerSummaryNetworkSettings {
+                networks: Some(HashMap::from([(
+                    "shop_default".to_owned(),
+                    EndpointSettings {
+                        network_id: Some("n1".to_owned()),
+                        ip_address: Some("172.22.0.2".to_owned()),
+                        ..Default::default()
+                    },
+                )])),
+            }),
             ..Default::default()
         }
     }
@@ -233,6 +318,22 @@ mod tests {
         assert_eq!(container.compose_project.as_deref(), Some("shop"));
         assert_eq!(container.compose_name().as_deref(), Some("web-2"));
         assert_eq!(container.short_id(), "aaaaaaaaaaaa");
+        assert_eq!(
+            container.volumes,
+            [VolumeMount {
+                volume: "shop_data".to_owned(),
+                destination: "/data".to_owned(),
+                read_only: true,
+            }]
+        );
+        assert_eq!(
+            container.networks,
+            [NetworkAttachment {
+                network_id: Some("n1".to_owned()),
+                network: "shop_default".to_owned(),
+                ip_address: Some("172.22.0.2".to_owned()),
+            }]
+        );
     }
 
     #[test]
