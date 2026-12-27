@@ -16,6 +16,8 @@ mod window;
 
 use gpui_kit::*;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::decorations::TitleBarStyle;
@@ -61,9 +63,12 @@ fn main() {
             Tokio::init(ctx, handle);
             ctx.set_global(open_shells);
 
-            // GPUI keeps running after its last window closes; quit then.
-            ctx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            // GPUI keeps running after its last window closes. Quit when the
+            // main window closes, even with the terminal window still open.
+            let main_window: Rc<Cell<Option<WindowId>>> = Rc::default();
+            let closing = main_window.clone();
+            ctx.on_window_closed(move |cx, closed| {
+                if closing.get() == Some(closed) || cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -78,11 +83,14 @@ fn main() {
                 ..Default::default()
             });
 
-            if let Err(error) = gpui_kit::open_window(options, ctx, |window, cx| {
+            match gpui_kit::open_window(options, ctx, |window, cx| {
                 cx.new(|cx| TugboatWindow::new(window, cx))
             }) {
-                eprintln!("tugboat: failed to open the main window: {error:#}");
-                ctx.quit();
+                Ok((handle, _)) => main_window.set(Some(handle.window_id())),
+                Err(error) => {
+                    eprintln!("tugboat: failed to open the main window: {error:#}");
+                    ctx.quit();
+                }
             }
 
             ctx.activate(true);

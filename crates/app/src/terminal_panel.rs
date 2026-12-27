@@ -27,6 +27,14 @@ pub enum Dock {
     Right,
 }
 
+/// What the panel asks of the main window, which owns the windows.
+pub enum PanelRequest {
+    /// Move the panel into a window of its own.
+    PopOut,
+    /// Close that window and dock the panel again.
+    DockBack,
+}
+
 /// A tab's shell: the terminal's state, and the subscription that hears
 /// when the shell ends.
 struct Session {
@@ -43,6 +51,8 @@ pub struct TerminalPanel {
     /// Hidden with its shells still running, or shown. A panel with no
     /// tabs is never drawn.
     shown: bool,
+    /// In a window of its own, not docked in the main window.
+    popped: bool,
     _containers: Subscription,
 }
 
@@ -55,13 +65,35 @@ impl TerminalPanel {
             dock: Dock::Bottom,
             maximized: false,
             shown: true,
+            popped: false,
             _containers: subscription,
         }
     }
+}
 
-    /// Whether the window should draw the panel.
+impl EventEmitter<PanelRequest> for TerminalPanel {}
+
+impl TerminalPanel {
+    /// Whether the main window should draw the panel: not while it has a
+    /// window of its own. Only one window may draw it at a time.
     pub fn is_open(&self) -> bool {
-        self.shown && !self.tabs.is_empty()
+        self.shown && !self.popped && !self.tabs.is_empty()
+    }
+
+    pub fn is_popped(&self) -> bool {
+        self.popped
+    }
+
+    /// The panel moved into its own window (`popped`, with that window) or
+    /// back into the main one. `window` is where it is drawn now, and gets
+    /// the keyboard.
+    pub fn set_popped(&mut self, popped: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.popped = popped;
+        self.shown = true;
+        self.maximized = false;
+        self.sync_visibility(cx);
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     pub fn dock(&self) -> Dock {
@@ -163,6 +195,10 @@ impl TerminalPanel {
         }
         if self.tabs.is_empty() {
             self.maximized = false;
+            // Nothing left to show in a window of its own.
+            if self.popped {
+                cx.emit(PanelRequest::DockBack);
+            }
         }
         self.sync_visibility(cx);
         self.focus_active(window, cx);
@@ -281,20 +317,6 @@ impl TerminalPanel {
                 }))
         });
 
-        let dock_button = |dock: Dock, icon: IconName, tooltip: &'static str| {
-            Button::new(tooltip)
-                .ghost()
-                .xsmall()
-                .icon(icon)
-                .tooltip(tooltip)
-                .selected(self.dock == dock && !self.maximized)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dock = dock;
-                    this.maximized = false;
-                    cx.notify();
-                }))
-        };
-
         h_flex()
             .flex_none()
             .h(px(40.))
@@ -312,6 +334,38 @@ impl TerminalPanel {
                     .children(tabs)
                     .children(new_shell),
             )
+            .child(self.render_toolbar(cx))
+    }
+
+    /// Docked: dock sides, maximise, pop out and hide. In its own window:
+    /// only the way back.
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.popped {
+            return Button::new("dock-back")
+                .ghost()
+                .xsmall()
+                .icon(IconName::PanelBottom)
+                .tooltip("Dock in the main window")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelRequest::DockBack)))
+                .into_any_element();
+        }
+        let dock_button = |dock: Dock, icon: IconName, tooltip: &'static str| {
+            Button::new(tooltip)
+                .ghost()
+                .xsmall()
+                .icon(icon)
+                .tooltip(tooltip)
+                .selected(self.dock == dock && !self.maximized)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dock = dock;
+                    this.maximized = false;
+                    cx.notify();
+                }))
+        };
+
+        h_flex()
+            .flex_none()
+            .gap_1()
             .child(dock_button(
                 Dock::Bottom,
                 IconName::PanelBottom,
@@ -342,6 +396,14 @@ impl TerminalPanel {
                     })),
             )
             .child(
+                Button::new("pop-out")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .tooltip("Open in a window of its own")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelRequest::PopOut))),
+            )
+            .child(
                 Button::new("hide-terminal")
                     .ghost()
                     .xsmall()
@@ -349,6 +411,7 @@ impl TerminalPanel {
                     .tooltip("Hide; the shells keep running")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
             )
+            .into_any_element()
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -425,11 +488,16 @@ impl TerminalPanel {
                 )
             })
             .child(
+                // The grid fills whole cells only, so a sliver of width and
+                // height is left over at the edges. Paint it, and the padding,
+                // in the terminal's own background, so the terminal looks
+                // edge to edge instead of framed in the page's colour.
                 div()
                     .flex_1()
                     .min_h_0()
                     .px_2()
                     .pt_1()
+                    .bg(terminal_background(&tab.payload.terminal, cx))
                     .child(Terminal::new(("terminal", id), &tab.payload.terminal)),
             )
             .into_any_element()
@@ -444,11 +512,19 @@ impl Render for TerminalPanel {
             .size_full()
             .bg(background)
             .border_color(border)
-            .when(!self.maximized, |panel| match self.dock {
+            // A border against the page, only when docked beside it.
+            .when(!self.maximized && !self.popped, |panel| match self.dock {
                 Dock::Bottom => panel.border_t_1(),
                 Dock::Right => panel.border_l_1(),
             })
             .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().child(self.render_body(cx)))
     }
+}
+
+/// The terminal's background colour, as its theme sets it.
+fn terminal_background(terminal: &Entity<TerminalState>, cx: &App) -> Rgba {
+    // gpui-cn does not export its `Rgb` type, but its fields are public.
+    let color = terminal.read(cx).colors().background();
+    rgb(u32::from(color.0) << 16 | u32::from(color.1) << 8 | u32::from(color.2))
 }

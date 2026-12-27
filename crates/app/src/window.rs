@@ -11,7 +11,7 @@ use gpui_kit::*;
 use crate::container_detail::{CloseDetail, ContainerDetail};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{ContainersPage, OpenContainer};
-use crate::terminal_panel::{Dock, TerminalPanel};
+use crate::terminal_panel::{Dock, PanelRequest, TerminalPanel};
 use crate::theme::MONO_FONT;
 
 /// The banner is black in light and dark mode alike.
@@ -46,6 +46,8 @@ pub struct TugboatWindow {
     /// side keeps the size it was given.
     bottom_split: Entity<ResizableState>,
     right_split: Entity<ResizableState>,
+    /// The panel's own window, while it is popped out.
+    popout: Option<AnyWindowHandle>,
     /// Set while the left button is held on the banner; the next mouse move
     /// then starts moving the window. Waiting for a move keeps a plain click
     /// or double click from turning into a drag.
@@ -62,6 +64,16 @@ impl TugboatWindow {
             cx.new(|cx| ContainersPage::new(containers.clone(), terminals.clone(), window, cx));
         // The layout follows the panel: shown, hidden, docked, maximised.
         cx.observe(&terminals, |_, _, cx| cx.notify()).detach();
+        // The panel asks; the main window opens and closes its window.
+        cx.subscribe_in(
+            &terminals,
+            window,
+            |this, _, request: &PanelRequest, window, cx| match request {
+                PanelRequest::PopOut => this.pop_out(cx),
+                PanelRequest::DockBack => this.dock_back(window, cx),
+            },
+        )
+        .detach();
 
         // The banner shows the connection, so render again when it changes.
         cx.observe(&containers, |_, _, cx| cx.notify()).detach();
@@ -81,6 +93,7 @@ impl TugboatWindow {
             terminals,
             bottom_split: cx.new(|_| ResizableState::default()),
             right_split: cx.new(|_| ResizableState::default()),
+            popout: None,
             drag_pending: false,
         }
     }
@@ -101,6 +114,41 @@ impl TugboatWindow {
         .detach();
         self.detail = Some(detail);
         cx.notify();
+    }
+
+    /// Move the terminal panel into a window of its own.
+    fn pop_out(&mut self, cx: &mut Context<Self>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(900.), px(560.)), cx)),
+            window_min_size: Some(size(px(480.), px(300.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Tugboat terminals".into()),
+                ..Default::default()
+            }),
+            // Always the compositor's title bar: this window has no banner
+            // to stand in for one.
+            window_decorations: Some(WindowDecorations::Server),
+            app_id: Some("tugboat".into()),
+            ..Default::default()
+        };
+        let panel = self.terminals.clone();
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| TerminalWindow::new(panel, window, cx))
+        }) {
+            Ok((handle, _)) => self.popout = Some(handle),
+            Err(error) => eprintln!("tugboat: failed to open the terminal window: {error:#}"),
+        }
+    }
+
+    /// Close the panel's window, and draw the panel here again.
+    fn dock_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popout) = self.popout.take() {
+            // `remove_window` does not ask `on_window_should_close`, so the
+            // panel is told here instead.
+            let _ = popout.update(cx, |_, window, _| window.remove_window());
+        }
+        self.terminals
+            .update(cx, |panel, cx| panel.set_popped(false, window, cx));
     }
 
     /// Back to the list. The terminal panel, and its shells, stay.
@@ -198,7 +246,7 @@ impl TugboatWindow {
         if count == 0 {
             return None;
         }
-        let shown = panel.is_open();
+        let shown = panel.is_open() || panel.is_popped();
         Some(
             h_flex()
                 .id("terminals-toggle")
@@ -218,6 +266,13 @@ impl TugboatWindow {
                     cx.stop_propagation();
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
+                    // Popped out: bring its window forward instead.
+                    if this.terminals.read(cx).is_popped()
+                        && let Some(popout) = this.popout
+                    {
+                        let _ = popout.update(cx, |_, window, _| window.activate_window());
+                        return;
+                    }
                     this.terminals
                         .update(cx, |panel, cx| panel.toggle(window, cx));
                 }))
@@ -433,5 +488,39 @@ impl Render for TugboatWindow {
                             .child(self.render_content(cx)),
                     ),
             )
+    }
+}
+
+/// The terminal panel in a window of its own.
+///
+/// The panel entity is the same one the main window docks: its tabs and
+/// shells move with it. Only one window draws it at a time.
+pub struct TerminalWindow {
+    panel: Entity<TerminalPanel>,
+}
+
+impl TerminalWindow {
+    fn new(panel: Entity<TerminalPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        panel.update(cx, |panel, cx| panel.set_popped(true, window, cx));
+        // Closing this window docks the panel again; the shells stay.
+        let docking = panel.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            docking.update(cx, |panel, cx| panel.set_popped(false, window, cx));
+            true
+        });
+        // Render again when the panel changes, such as its tabs.
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        Self { panel }
+    }
+}
+
+impl Render for TerminalWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.panel.clone())
     }
 }
