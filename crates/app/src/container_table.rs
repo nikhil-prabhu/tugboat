@@ -124,6 +124,83 @@ impl Col {
     }
 }
 
+/// The columns the table sorts by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Name,
+    Image,
+    Status,
+    Created,
+}
+
+impl SortColumn {
+    /// The column a header sorts by, if it sorts.
+    pub fn of(col: Col) -> Option<Self> {
+        match col {
+            Col::Name => Some(Self::Name),
+            Col::Image => Some(Self::Image),
+            Col::Status => Some(Self::Status),
+            Col::Created => Some(Self::Created),
+            _ => None,
+        }
+    }
+
+    /// The first click's direction: A to Z, running first, but newest
+    /// first for Created.
+    fn starts_descending(self) -> bool {
+        self == Self::Created
+    }
+}
+
+/// How the table is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sort {
+    pub column: SortColumn,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self {
+            column: SortColumn::Name,
+            descending: false,
+        }
+    }
+}
+
+impl Sort {
+    /// After a click on `column`'s header: the same column turns around,
+    /// another starts in its own first direction.
+    pub fn clicked(self, column: SortColumn) -> Self {
+        if column == self.column {
+            Self {
+                column,
+                descending: !self.descending,
+            }
+        } else {
+            Self {
+                column,
+                descending: column.starts_descending(),
+            }
+        }
+    }
+}
+
+/// The order the Status column sorts in: the most active first.
+pub fn status_rank(state: ContainerState) -> u8 {
+    match state {
+        ContainerState::Running => 0,
+        ContainerState::Restarting => 1,
+        ContainerState::Paused => 2,
+        ContainerState::Stopping => 3,
+        ContainerState::Created => 4,
+        ContainerState::Exited => 5,
+        ContainerState::Dead => 6,
+        ContainerState::Removing => 7,
+        ContainerState::Unknown => 8,
+    }
+}
+
 /// How tall each row is. The list is virtualised with `uniform_list`, which
 /// needs every row to be the same height.
 pub const ROW_HEIGHT: Pixels = px(60.);

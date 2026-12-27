@@ -111,7 +111,9 @@ mod tests {
     #[test]
     fn every_icon_the_app_uses_loads() {
         let used = [
+            IconName::ArrowDown,
             IconName::ArrowLeft,
+            IconName::ArrowUp,
             IconName::ChartLine,
             IconName::ChevronDown,
             IconName::ChevronRight,

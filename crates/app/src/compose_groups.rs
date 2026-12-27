@@ -2,12 +2,14 @@
 //! grouped under a row for the project. No GPUI state here, so it can be
 //! tested on its own.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+use std::time::SystemTime;
 
 use tugboat_engine::{Container, ContainerAction};
 
 use crate::container_actions::{Target, applicable};
-use crate::container_table::{Filter, is_running};
+use crate::container_table::{Filter, Sort, SortColumn, is_running, status_rank};
 
 /// One row of the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,10 +33,10 @@ pub struct Project {
     pub collapsed: bool,
 }
 
-/// Build the rows from the list, which is sorted by name.
+/// Build the rows from the list.
 ///
-/// - Projects and containers outside one are sorted together, a project
-///   by its name.
+/// - Projects and containers outside one are sorted together by `sort`,
+///   each project as one unit, and a project's members among themselves.
 /// - A project shows when any member passes the filter, with only those
 ///   members; the filter matches the project's name too, so searching for a
 ///   project lists all of it.
@@ -44,10 +46,10 @@ pub fn group_rows(
     containers: &[Container],
     filter: &Filter,
     collapsed: &HashSet<String>,
+    sort: Sort,
 ) -> Vec<Row> {
-    // A BTreeMap keeps the projects sorted by name.
     let mut projects: BTreeMap<&str, Project> = BTreeMap::new();
-    let mut entries: Vec<(&str, Row)> = Vec::new();
+    let mut entries: Vec<(SortKey, Row)> = Vec::new();
 
     for (ix, container) in containers.iter().enumerate() {
         let passes = filter.matches(container);
@@ -64,18 +66,27 @@ pub fn group_rows(
                     project.shown.push(ix);
                 }
             }
-            None if passes => entries.push((&container.name, Row::Container { ix, nested: false })),
+            None if passes => entries.push((
+                SortKey::of(container, sort.column),
+                Row::Container { ix, nested: false },
+            )),
             None => {}
         }
     }
-    entries.extend(
-        projects
-            .into_iter()
-            .filter(|(_, project)| !project.shown.is_empty())
-            .map(|(name, project)| (name, Row::Project(project))),
-    );
-    // Stable, so a project's place among same-named containers is fixed.
-    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (_, mut project) in projects {
+        if project.shown.is_empty() {
+            continue;
+        }
+        let key = SortKey::of_project(&project, containers, sort.column);
+        project.shown.sort_by(|&a, &b| {
+            sort.order(
+                &SortKey::of(&containers[a], sort.column),
+                &SortKey::of(&containers[b], sort.column),
+            )
+        });
+        entries.push((key, Row::Project(project)));
+    }
+    entries.sort_by(|a, b| sort.order(&a.0, &b.0));
 
     let mut rows = Vec::with_capacity(entries.len());
     for (_, row) in entries {
@@ -96,6 +107,75 @@ pub fn group_rows(
         }
     }
     rows
+}
+
+/// What a row sorts by: the sorted column's value, then its name to break
+/// ties, always A to Z.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SortKey {
+    value: SortValue,
+    name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SortValue {
+    /// Name and image, compared ignoring case.
+    Text(String),
+    Rank(u8),
+    Time(Option<SystemTime>),
+}
+
+impl SortKey {
+    fn of(container: &Container, column: SortColumn) -> Self {
+        let value = match column {
+            SortColumn::Name => SortValue::Text(container.name.to_lowercase()),
+            SortColumn::Image => SortValue::Text(container.image.to_lowercase()),
+            SortColumn::Status => SortValue::Rank(status_rank(container.state)),
+            SortColumn::Created => SortValue::Time(container.created),
+        };
+        Self {
+            value,
+            name: container.name.to_lowercase(),
+        }
+    }
+
+    /// A project sorts by its name, its first image, its most active
+    /// member, or its newest member.
+    fn of_project(project: &Project, containers: &[Container], column: SortColumn) -> Self {
+        let members = || project.members.iter().filter_map(|&ix| containers.get(ix));
+        let value = match column {
+            SortColumn::Name => SortValue::Text(project.name.to_lowercase()),
+            SortColumn::Image => SortValue::Text(
+                members()
+                    .map(|c| c.image.to_lowercase())
+                    .min()
+                    .unwrap_or_default(),
+            ),
+            SortColumn::Status => SortValue::Rank(
+                members()
+                    .map(|c| status_rank(c.state))
+                    .min()
+                    .unwrap_or(u8::MAX),
+            ),
+            SortColumn::Created => SortValue::Time(members().filter_map(|c| c.created).max()),
+        };
+        Self {
+            value,
+            name: project.name.to_lowercase(),
+        }
+    }
+}
+
+impl Sort {
+    fn order(self, a: &SortKey, b: &SortKey) -> Ordering {
+        let by_value = a.value.cmp(&b.value);
+        let by_value = if self.descending {
+            by_value.reverse()
+        } else {
+            by_value
+        };
+        by_value.then_with(|| a.name.cmp(&b.name))
+    }
 }
 
 /// The containers the rows show, including the members of collapsed
@@ -209,7 +289,7 @@ mod tests {
     #[test]
     fn groups_projects_among_the_other_containers() {
         let list = list();
-        let rows = group_rows(&list, &Filter::default(), &HashSet::new());
+        let rows = group_rows(&list, &Filter::default(), &HashSet::new(), Sort::default());
         assert_eq!(
             describe(&rows, &list),
             [
@@ -228,7 +308,7 @@ mod tests {
     fn collapsed_projects_hide_their_members_unless_filtering() {
         let list = list();
         let collapsed = HashSet::from(["shop".to_owned()]);
-        let rows = group_rows(&list, &Filter::default(), &collapsed);
+        let rows = group_rows(&list, &Filter::default(), &collapsed, Sort::default());
         assert_eq!(
             describe(&rows, &list),
             ["alpha", "[blog]", "  blog-app-1", "[shop]", "zed"]
@@ -240,7 +320,7 @@ mod tests {
             query: "web".to_owned(),
             running_only: false,
         };
-        let rows = group_rows(&list, &filter, &collapsed);
+        let rows = group_rows(&list, &filter, &collapsed, Sort::default());
         assert_eq!(describe(&rows, &list), ["[shop]", "  shop-web-1"]);
     }
 
@@ -251,7 +331,7 @@ mod tests {
             query: String::new(),
             running_only: true,
         };
-        let rows = group_rows(&list, &filter, &HashSet::new());
+        let rows = group_rows(&list, &filter, &HashSet::new(), Sort::default());
         assert_eq!(
             describe(&rows, &list),
             ["alpha", "[blog]", "  blog-app-1", "[shop]", "  shop-db-1"]
@@ -267,7 +347,7 @@ mod tests {
             query: "shop".to_owned(),
             running_only: false,
         };
-        let rows = group_rows(&list, &filter, &HashSet::new());
+        let rows = group_rows(&list, &filter, &HashSet::new(), Sort::default());
         assert_eq!(
             describe(&rows, &list),
             ["[shop]", "  shop-db-1", "  shop-web-1"]
@@ -299,5 +379,65 @@ mod tests {
 
         let paused = [target(Paused)];
         assert_eq!(project_secondary(&paused), [ContainerAction::Unpause]);
+    }
+
+    #[test]
+    fn sorts_projects_as_units_and_their_members_inside() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let mut list = list();
+        let at = |seconds| Some(UNIX_EPOCH + Duration::from_secs(seconds));
+        for container in &mut list {
+            container.created = match container.name.as_str() {
+                "alpha" => at(10),
+                "blog-app-1" => at(20),
+                "shop-db-1" => at(30),
+                "shop-web-1" => at(50),
+                _ => at(40), // zed
+            };
+        }
+        let rows = |sort| {
+            describe(
+                &group_rows(&list, &Filter::default(), &HashSet::new(), sort),
+                &list,
+            )
+        };
+
+        // Newest first: shop's newest member (50) puts it first.
+        let newest = Sort::default().clicked(SortColumn::Created);
+        assert!(newest.descending);
+        assert_eq!(
+            rows(newest),
+            [
+                "[shop]",
+                "  shop-web-1",
+                "  shop-db-1",
+                "zed",
+                "[blog]",
+                "  blog-app-1",
+                "alpha"
+            ]
+        );
+
+        // Running first; ties by name. shop has a running member.
+        let status = Sort::default().clicked(SortColumn::Status);
+        assert_eq!(
+            rows(status),
+            [
+                "alpha",
+                "[blog]",
+                "  blog-app-1",
+                "[shop]",
+                "  shop-db-1",
+                "  shop-web-1",
+                "zed"
+            ]
+        );
+
+        // Clicking Name again turns it around.
+        let reversed = Sort::default().clicked(SortColumn::Name);
+        assert!(reversed.descending);
+        assert_eq!(rows(reversed).first().map(String::as_str), Some("zed"));
+        assert_eq!(rows(reversed).last().map(String::as_str), Some("alpha"));
     }
 }

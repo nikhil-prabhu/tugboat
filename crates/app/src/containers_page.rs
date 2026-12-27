@@ -24,7 +24,8 @@ use crate::action_bar;
 use crate::compose_groups::{Project, ProjectStatus, Row, group_rows, shown_containers};
 use crate::container_actions::{self, BULK_ACTIONS, Target, applicable, failure_message};
 use crate::container_table::{
-    Col, Filter, ROW_HEIGHT, created_text, is_running, or_dash, published_ports, status_dot,
+    Col, Filter, ROW_HEIGHT, Sort, SortColumn, created_text, is_running, or_dash, published_ports,
+    status_dot,
 };
 use crate::containers::{ActionsFinished, Connection, ContainersState};
 use crate::terminal_panel::TerminalPanel;
@@ -49,6 +50,7 @@ pub struct ContainersPage {
     /// Projects whose containers are hidden, by name. Kept while the app
     /// runs.
     collapsed: HashSet<String>,
+    sort: Sort,
     /// Ids of the checked containers. Ids, not row numbers, so a check
     /// stays on its container when rows move.
     checked: HashSet<String>,
@@ -105,6 +107,7 @@ impl ContainersPage {
             filter: Filter::default(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
+            sort: Sort::default(),
             checked: HashSet::new(),
         };
         page.refresh_rows(cx);
@@ -115,7 +118,7 @@ impl ContainersPage {
     /// changes.
     fn refresh_rows(&mut self, cx: &App) {
         let containers = self.containers.read(cx).list().containers();
-        self.rows = group_rows(containers, &self.filter, &self.collapsed);
+        self.rows = group_rows(containers, &self.filter, &self.collapsed, self.sort);
         // Forget checks on containers that are gone.
         let ids: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
         self.checked.retain(|id| ids.contains(id.as_str()));
@@ -323,7 +326,7 @@ impl ContainersPage {
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
+        let (border, muted, foreground) = (theme.border, theme.muted_foreground, theme.foreground);
         let visible_ids = self.visible_ids(cx);
         let all_checked =
             !visible_ids.is_empty() && visible_ids.iter().all(|id| self.checked.contains(id));
@@ -352,6 +355,29 @@ impl ContainersPage {
                                         this.checked.remove(&id);
                                     }
                                 }
+                                cx.notify();
+                            })),
+                    )
+                } else if let Some(column) = SortColumn::of(col) {
+                    // A sortable header: click to sort, again to reverse.
+                    let active = self.sort.column == column;
+                    let arrow = if self.sort.descending {
+                        IconName::ArrowDown
+                    } else {
+                        IconName::ArrowUp
+                    };
+                    cell.child(
+                        h_flex()
+                            .id(("sort", col as usize))
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|title| title.text_color(foreground))
+                            .when(active, |title| title.text_color(foreground))
+                            .child(col.title())
+                            .when(active, |title| title.child(Icon::new(arrow).size_3p5()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sort = this.sort.clicked(column);
+                                this.refresh_rows(cx);
                                 cx.notify();
                             })),
                     )
