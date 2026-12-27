@@ -4,7 +4,7 @@
 //! state here, so it can be tested on its own.
 
 use gpui_kit::assets::IconName;
-use tugboat_engine::{ActionError, Container, ContainerAction, ContainerState};
+use tugboat_engine::{Container, ContainerAction, ContainerState, RequestError};
 
 /// A container an action is aimed at: its id for the engine, its name for
 /// the messages.
@@ -149,7 +149,7 @@ pub fn delete_confirmation(targets: &[Target]) -> DeleteConfirmation {
 pub fn failure_message(
     action: ContainerAction,
     total: usize,
-    failures: &[(Target, ActionError)],
+    failures: &[(Target, RequestError)],
 ) -> Option<(String, String)> {
     let verb = action.verb();
     match failures {
@@ -177,7 +177,7 @@ pub fn failure_message(
 
 #[cfg(test)]
 mod tests {
-    use tugboat_engine::{ActionError, ContainerAction, ContainerState};
+    use tugboat_engine::{ContainerAction, ContainerState, RequestError};
 
     use super::{Target, applicable, delete_confirmation, failure_message, primary, secondary};
 
@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn failures_become_one_message() {
         let web = target("web", ContainerState::Exited);
-        let refused = ActionError::Conflict("container web is not running".to_owned());
+        let refused = RequestError::Conflict("container web is not running".to_owned());
 
         assert_eq!(failure_message(ContainerAction::Pause, 1, &[]), None);
         assert_eq!(
@@ -258,7 +258,7 @@ mod tests {
             ))
         );
         let (title, message) =
-            failure_message(ContainerAction::Stop, 5, &[(web, ActionError::NotFound)])
+            failure_message(ContainerAction::Stop, 5, &[(web, RequestError::NotFound)])
                 .expect("a message");
         assert_eq!(title, "Couldn't stop 1 of 5 containers");
         assert_eq!(message, "web: The container no longer exists.");

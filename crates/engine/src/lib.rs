@@ -4,12 +4,20 @@
 //! of its public API.
 
 mod actions;
+mod client;
 mod connect;
 mod container;
+mod exec;
 mod image_ref;
+mod inspect;
 mod watch;
 
-pub use actions::{ActionError, Actions, ContainerAction};
+pub use actions::ContainerAction;
+pub use client::{Client, RequestError};
 pub use connect::{ConnectError, Endpoint, Engine};
 pub use container::{COMPOSE_PROJECT_LABEL, Container, ContainerState, PortMapping};
+pub use exec::{
+    Shell, ShellControl, ShellError, ShellInput, ShellOutput, ShellStatus, TerminalSize,
+};
+pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
 pub use watch::{WatchEvent, watch_containers};

@@ -2,13 +2,16 @@
 //! page.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, InteractiveElementExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::container_detail::{CloseDetail, ContainerDetail};
 use crate::containers::{Connection, ContainersState};
-use crate::containers_page::ContainersPage;
+use crate::containers_page::{ContainersPage, OpenContainer};
+use crate::terminal_panel::{Dock, TerminalPanel};
 use crate::theme::MONO_FONT;
 
 /// The banner is black in light and dark mode alike.
@@ -35,6 +38,14 @@ pub struct TugboatWindow {
     /// pages and the banner's engine status.
     containers: Entity<ContainersState>,
     containers_page: Entity<ContainersPage>,
+    /// The container whose page is open in place of the list, if any.
+    detail: Option<Entity<ContainerDetail>>,
+    /// Shells in containers, below or beside the page.
+    terminals: Entity<TerminalPanel>,
+    /// The sizes of the page and the panel, one state per side, so each
+    /// side keeps the size it was given.
+    bottom_split: Entity<ResizableState>,
+    right_split: Entity<ResizableState>,
     /// Set while the left button is held on the banner; the next mouse move
     /// then starts moving the window. Waiting for a move keeps a plain click
     /// or double click from turning into a drag.
@@ -46,15 +57,56 @@ impl TugboatWindow {
         // Child entities are created with `cx.new`. Each owns its own state
         // and can notify on its own; the window holds handles to them.
         let containers = cx.new(ContainersState::new);
-        let containers_page = cx.new(|cx| ContainersPage::new(containers.clone(), window, cx));
+        let terminals = cx.new(|cx| TerminalPanel::new(containers.clone(), cx));
+        let containers_page =
+            cx.new(|cx| ContainersPage::new(containers.clone(), terminals.clone(), window, cx));
+        // The layout follows the panel: shown, hidden, docked, maximised.
+        cx.observe(&terminals, |_, _, cx| cx.notify()).detach();
 
         // The banner shows the connection, so render again when it changes.
         cx.observe(&containers, |_, _, cx| cx.notify()).detach();
 
+        // A click on a row opens that container's page.
+        cx.subscribe_in(
+            &containers_page,
+            window,
+            |this, _, OpenContainer(id), window, cx| this.open_detail(id, window, cx),
+        )
+        .detach();
+
         Self {
             containers,
             containers_page,
+            detail: None,
+            terminals,
+            bottom_split: cx.new(|_| ResizableState::default()),
+            right_split: cx.new(|_| ResizableState::default()),
             drag_pending: false,
+        }
+    }
+
+    fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(container) = self.containers.read(cx).container(id).cloned() else {
+            return;
+        };
+        self.close_detail(cx);
+        let (containers, terminals) = (self.containers.clone(), self.terminals.clone());
+        let detail =
+            cx.new(|cx| ContainerDetail::new(containers, terminals, container, window, cx));
+        // The detail's back button, or the container's deletion, closes it.
+        // The subscription lives as long as the detail entity.
+        cx.subscribe(&detail, |this, _, _: &CloseDetail, cx| {
+            this.close_detail(cx)
+        })
+        .detach();
+        self.detail = Some(detail);
+        cx.notify();
+    }
+
+    /// Back to the list. The terminal panel, and its shells, stay.
+    fn close_detail(&mut self, cx: &mut Context<Self>) {
+        if self.detail.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -131,10 +183,90 @@ impl TugboatWindow {
             })
             .child(logo)
             .child(div().flex_1())
+            .children(self.render_terminals_toggle(cx))
             .child(self.render_engine_status(cx))
             .when(client_decorated, |banner| {
                 banner.child(window_controls(window, &layout.right))
             })
+    }
+
+    /// Shows or hides the terminal panel, while it has shells. Hidden, the
+    /// shells keep running, and this is the way back to them.
+    fn render_terminals_toggle(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let panel = self.terminals.read(cx);
+        let count = panel.tab_count();
+        if count == 0 {
+            return None;
+        }
+        let shown = panel.is_open();
+        Some(
+            h_flex()
+                .id("terminals-toggle")
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.2))
+                .text_sm()
+                .when(shown, |pill| pill.bg(hsla(0., 0., 1., 0.12)))
+                .hover(|style| style.bg(hsla(0., 0., 1., 0.18)))
+                .cursor_pointer()
+                // Keep a press here from starting a window drag.
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.terminals
+                        .update(cx, |panel, cx| panel.toggle(window, cx));
+                }))
+                .child(Icon::new(IconName::SquareTerminal).size(px(14.)))
+                .child(format!("Terminals ({count})")),
+        )
+    }
+
+    /// The page, with the terminal panel below or beside it when open. The
+    /// edge between them can be dragged.
+    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let page = match &self.detail {
+            Some(detail) => detail.clone().into_any_element(),
+            None => self.containers_page.clone().into_any_element(),
+        };
+        let panel = self.terminals.read(cx);
+        if !panel.is_open() {
+            return page;
+        }
+        if panel.is_maximized() {
+            return self.terminals.clone().into_any_element();
+        }
+        let terminals = self.terminals.clone();
+        match panel.dock() {
+            Dock::Bottom => v_resizable("bottom-split")
+                .with_state(&self.bottom_split)
+                .child(resizable_panel().child(page))
+                .child(
+                    // `fixed` keeps the panel's height when the window
+                    // resizes; the page takes the difference.
+                    resizable_panel()
+                        .size(px(320.))
+                        .size_range(px(140.)..px(10_000.))
+                        .fixed()
+                        .child(terminals),
+                )
+                .into_any_element(),
+            Dock::Right => h_resizable("right-split")
+                .with_state(&self.right_split)
+                .child(resizable_panel().child(page))
+                .child(
+                    resizable_panel()
+                        .size(px(560.))
+                        .size_range(px(320.)..px(10_000.))
+                        .fixed()
+                        .child(terminals),
+                )
+                .into_any_element(),
+        }
     }
 
     /// A pill with the engine's state and endpoint.
@@ -173,7 +305,7 @@ impl TugboatWindow {
             })
     }
 
-    fn render_sidebar(&self, cx: &App) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Pages still to come are shown, greyed out, so the layout is settled.
         let soon = |label: &'static str, icon: IconName| {
             SidebarMenuItem::new(label)
@@ -190,7 +322,9 @@ impl TugboatWindow {
             .child(
                 SidebarMenuItem::new("Containers")
                     .icon(IconName::Container)
-                    .active(true),
+                    .active(true)
+                    // Also the way back from a container's page.
+                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
             )
             .child(soon("Images", IconName::Layers))
             .child(soon("Volumes", IconName::HardDrive))
@@ -296,7 +430,7 @@ impl Render for TugboatWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.containers_page.clone()),
+                            .child(self.render_content(cx)),
                     ),
             )
     }

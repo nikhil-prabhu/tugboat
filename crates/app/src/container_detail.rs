@@ -1,0 +1,548 @@
+//! One container's page: a header with its actions, and tabs for its logs,
+//! its stats and its configuration. Its shells open in the terminal panel.
+
+use std::collections::HashSet;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::link::Link;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use tugboat_engine::{Container, ContainerDetails, ContainerState};
+
+use crate::action_bar;
+use crate::container_table::status_dot;
+use crate::containers::{Connection, ContainersState};
+use crate::containers_page::notice;
+use crate::runtime::Tokio;
+use crate::terminal_panel::TerminalPanel;
+use crate::theme::MONO_FONT;
+
+/// The tabs, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailTab {
+    Logs,
+    Stats,
+    Inspect,
+}
+
+impl DetailTab {
+    const ALL: [DetailTab; 3] = [Self::Logs, Self::Stats, Self::Inspect];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Logs => "Logs",
+            Self::Stats => "Stats",
+            Self::Inspect => "Inspect",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Logs => IconName::ScrollText,
+            Self::Stats => IconName::ChartLine,
+            Self::Inspect => IconName::Info,
+        }
+    }
+
+    /// Logs and stats come later.
+    fn is_ready(self) -> bool {
+        self == Self::Inspect
+    }
+}
+
+/// Where the Inspect tab's data stands.
+enum Inspection {
+    Loading,
+    Loaded(Box<ContainerDetails>),
+    Failed(String),
+}
+
+/// Asks the window to go back to the list.
+pub struct CloseDetail;
+
+pub struct ContainerDetail {
+    containers: Entity<ContainersState>,
+    terminals: Entity<TerminalPanel>,
+    id: String,
+    /// The container as last seen in the list, so the header can still be
+    /// drawn for a moment after it is gone.
+    container: Container,
+    tab: DetailTab,
+    inspection: Inspection,
+    /// The state and status text the inspection was fetched for; a change
+    /// of either fetches it again.
+    inspected_for: Option<(ContainerState, String)>,
+    _inspect_task: Option<Task<()>>,
+    /// Environment variables whose masked value is shown.
+    revealed: HashSet<String>,
+    /// Set once the container is gone, so the window is told only once.
+    closing: bool,
+    _containers: Subscription,
+}
+
+impl EventEmitter<CloseDetail> for ContainerDetail {}
+
+impl ContainerDetail {
+    pub fn new(
+        containers: Entity<ContainersState>,
+        terminals: Entity<TerminalPanel>,
+        container: Container,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // `observe_in` is `observe` with the window, which showing a
+        // notification needs.
+        let subscription = cx.observe_in(&containers, window, |this, _, window, cx| {
+            this.containers_changed(window, cx);
+        });
+        let mut detail = Self {
+            containers,
+            terminals,
+            id: container.id.clone(),
+            container,
+            tab: DetailTab::Inspect,
+            inspection: Inspection::Loading,
+            inspected_for: None,
+            _inspect_task: None,
+            revealed: HashSet::new(),
+            closing: false,
+            _containers: subscription,
+        };
+        detail.inspect(cx);
+        detail
+    }
+
+    fn containers_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.containers.read(cx);
+        let connected = *state.list().connection() == Connection::Connected;
+        match state.container(&self.id).cloned() {
+            Some(container) => {
+                self.container = container;
+                if self.inspected_for.as_ref()
+                    != Some(&(self.container.state, self.container.status.clone()))
+                {
+                    self.inspect(cx);
+                }
+            }
+            // A failed connection empties the list, so only a connected
+            // list without the container means it was deleted.
+            None if connected && !self.closing => {
+                self.closing = true;
+                let message = format!("{} was deleted.", self.container.name);
+                window.push_notification(Notification::info(message), cx);
+                cx.emit(CloseDetail);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    fn inspect(&mut self, cx: &mut Context<Self>) {
+        self.inspected_for = Some((self.container.state, self.container.status.clone()));
+        let client = self.containers.read(cx).client().clone();
+        let id = self.id.clone();
+        let request = Tokio::handle(cx).spawn(async move { client.inspect(&id).await });
+        // Replacing the task drops, and so cancels, an older one.
+        self._inspect_task = Some(cx.spawn(async move |this, cx| {
+            let inspection = match request.await {
+                Ok(Ok(details)) => Inspection::Loaded(Box::new(details)),
+                Ok(Err(error)) => Inspection::Failed(error.to_string()),
+                Err(_) => Inspection::Failed("The request stopped unexpectedly.".to_owned()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.inspection = inspection;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+        if tab.is_ready() && tab != self.tab {
+            self.tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let container = &self.container;
+
+        let back = Button::new("back")
+            .ghost()
+            .small()
+            .icon(IconName::ArrowLeft)
+            .label("Containers")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(CloseDetail)));
+
+        let image = match container.image_page.clone() {
+            Some(page) => Link::new("image")
+                .href(page)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(container.image.clone())
+                .into_any_element(),
+            None => div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(container.image.clone())
+                .into_any_element(),
+        };
+
+        v_flex().gap_3().child(h_flex().child(back)).child(
+            h_flex()
+                .gap_4()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(status_dot(container.state, cx))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_3xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(container.name.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .text_sm()
+                                .child(image)
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_color(muted)
+                                        .child(container.short_id().to_owned()),
+                                )
+                                .child(div().text_color(muted).child(container.status.clone())),
+                        ),
+                )
+                .child(action_bar::buttons(
+                    0,
+                    &self.containers,
+                    &self.terminals,
+                    container,
+                    cx,
+                )),
+        )
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = DetailTab::ALL
+            .iter()
+            .position(|tab| *tab == self.tab)
+            .unwrap_or_default();
+        TabBar::new("detail-tabs")
+            .underline()
+            .selected_index(selected)
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                if let Some(tab) = DetailTab::ALL.get(*ix) {
+                    this.select_tab(*tab, cx);
+                }
+            }))
+            .children(DetailTab::ALL.map(|tab| {
+                Tab::new()
+                    .icon(Icon::new(tab.icon()))
+                    .label(if tab.is_ready() {
+                        tab.label().to_owned()
+                    } else {
+                        format!("{} (soon)", tab.label())
+                    })
+                    .disabled(!tab.is_ready())
+            }))
+    }
+
+    fn render_inspect(&self, cx: &mut Context<Self>) -> AnyElement {
+        let details = match &self.inspection {
+            Inspection::Loading => {
+                return notice(IconName::Info, "Loading…".into(), None, cx);
+            }
+            Inspection::Failed(message) => {
+                return notice(
+                    IconName::CircleAlert,
+                    "Could not inspect the container".into(),
+                    Some(message.clone().into()),
+                    cx,
+                );
+            }
+            Inspection::Loaded(details) => details,
+        };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+
+        let value = |id: String, text: String| -> AnyElement {
+            div()
+                .min_w_0()
+                .font_family(MONO_FONT)
+                .text_sm()
+                .child(SelectableText::new(SharedString::from(id), text))
+                .into_any_element()
+        };
+        let row = |key: SharedString, value: AnyElement| {
+            h_flex()
+                .items_start()
+                .gap_4()
+                .py_1()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(200.))
+                        .truncate()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(key),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let section = |title: &'static str, rows: Vec<AnyElement>| {
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .pb_1()
+                        .child(title),
+                )
+                .when(rows.is_empty(), |section| {
+                    section.child(div().text_sm().text_color(muted).child("None"))
+                })
+                .children(rows)
+        };
+
+        let overview: Vec<AnyElement> = [
+            ("ID", Some(details.id.clone())),
+            ("Image", Some(details.image.clone())),
+            ("Image ID", details.image_id.clone()),
+            ("Command", Some(shell_words(&details.command))),
+            ("Created", details.created.clone()),
+            ("Started", details.started.clone()),
+            ("Finished", details.finished.clone()),
+            ("Exit code", details.exit_code.map(|code| code.to_string())),
+            ("Error", details.error.clone()),
+            ("Restart policy", details.restart_policy.clone()),
+            (
+                "Restarts",
+                (details.restart_count > 0).then(|| details.restart_count.to_string()),
+            ),
+            ("Working directory", details.working_dir.clone()),
+            ("User", details.user.clone()),
+            ("Hostname", details.hostname.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(key, text)| {
+            let text = text.filter(|text| !text.is_empty())?;
+            Some(row(key.into(), value(format!("overview:{key}"), text)).into_any_element())
+        })
+        .collect();
+
+        let ports = details
+            .ports
+            .iter()
+            .map(|port| {
+                let published = if port.published.is_empty() {
+                    "exposed only".to_owned()
+                } else {
+                    port.published.join(", ")
+                };
+                row(
+                    port.port.clone().into(),
+                    value(format!("port:{}", port.port), published),
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let mounts = details
+            .mounts
+            .iter()
+            .map(|mount| {
+                let mode = if mount.read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                };
+                row(
+                    mount.destination.clone().into(),
+                    value(
+                        format!("mount:{}", mount.destination),
+                        format!("{} {} · {mode}", mount.kind, mount.source),
+                    ),
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let networks = details
+            .networks
+            .iter()
+            .map(|network| {
+                let mut parts = Vec::new();
+                if let Some(ip) = &network.ip_address {
+                    parts.push(format!("IP {ip}"));
+                }
+                if let Some(gateway) = &network.gateway {
+                    parts.push(format!("gateway {gateway}"));
+                }
+                if parts.is_empty() {
+                    parts.push("no address".to_owned());
+                }
+                row(
+                    network.name.clone().into(),
+                    value(format!("network:{}", network.name), parts.join(" · ")),
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let env = details
+            .env
+            .iter()
+            .enumerate()
+            .map(|(ix, (key, text))| {
+                let secret = looks_secret(key);
+                let shown = !secret || self.revealed.contains(key);
+                let text = if shown {
+                    text.clone()
+                } else {
+                    "••••••••".to_owned()
+                };
+                let mut line = h_flex()
+                    .gap_2()
+                    .child(div().min_w_0().child(value(format!("env:{ix}"), text)));
+                if secret {
+                    let key = key.clone();
+                    line = line.child(
+                        Button::new(("reveal", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if shown {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            })
+                            .tooltip(if shown { "Hide" } else { "Show" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.revealed.remove(&key) {
+                                    this.revealed.insert(key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                row(key.clone().into(), line.into_any_element()).into_any_element()
+            })
+            .collect();
+
+        let labels = details
+            .labels
+            .iter()
+            .map(|(key, text)| {
+                row(
+                    key.clone().into(),
+                    value(format!("label:{key}"), text.clone()),
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("inspect")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .gap_8()
+                    .pb_8()
+                    .child(section("Overview", overview))
+                    .child(section("Ports", ports))
+                    .child(section("Mounts", mounts))
+                    .child(section("Networks", networks))
+                    .child(section("Environment", env))
+                    .child(section("Labels", labels)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ContainerDetail {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Logs and Stats cannot be selected yet.
+        let body = self.render_inspect(cx);
+        v_flex()
+            .size_full()
+            .px_8()
+            .pt_5()
+            .pb_4()
+            .gap_5()
+            .child(self.render_header(cx))
+            .child(self.render_tabs(cx))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+/// Whether an environment variable's name suggests a secret, so its value
+/// is masked until asked for.
+fn looks_secret(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+        "KEY",
+        "CREDENTIAL",
+        "PRIVATE",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+/// A command as a shell would read it: words with spaces or quotes in
+/// single quotes.
+fn shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| {
+            let plain = !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:=,@+%".contains(c));
+            if plain {
+                word.clone()
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{looks_secret, shell_words};
+
+    #[test]
+    fn masks_names_that_look_secret() {
+        assert!(looks_secret("POSTGRES_PASSWORD"));
+        assert!(looks_secret("api_key"));
+        assert!(looks_secret("GITHUB_TOKEN"));
+        assert!(!looks_secret("PATH"));
+        assert!(!looks_secret("TZ"));
+    }
+
+    #[test]
+    fn quotes_words_a_shell_would_split() {
+        let words = ["nginx", "-g", "daemon off;", "it's", ""].map(str::to_owned);
+        assert_eq!(shell_words(&words), r"nginx -g 'daemon off;' 'it'\''s' ''");
+    }
+}

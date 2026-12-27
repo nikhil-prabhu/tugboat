@@ -1,13 +1,11 @@
 //! Lifecycle actions on containers: start, stop, restart, pause, unpause and
 //! remove.
 
-use std::fmt;
-use std::sync::{Mutex, PoisonError};
-
 use bollard::errors::Error as BollardError;
 use bollard::query_parameters::RemoveContainerOptions;
 
-use crate::connect::{ConnectError, Endpoint, Engine, classify};
+use crate::client::{Client, RequestError};
+use crate::connect::Engine;
 use crate::container::ContainerState;
 
 /// Something that can be done to a container.
@@ -57,117 +55,13 @@ impl ContainerAction {
     }
 }
 
-/// Why an action failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActionError {
-    /// The container no longer exists.
-    NotFound,
-    /// Docker refused the action in the container's current state; its own
-    /// message says why, such as "Container … is not running".
-    Conflict(String),
-    /// The engine could not be reached.
-    EngineUnreachable(ConnectError),
-    Other(String),
-}
-
-impl fmt::Display for ActionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound => f.write_str("The container no longer exists."),
-            Self::Conflict(message) | Self::Other(message) => f.write_str(&sentence(message)),
-            Self::EngineUnreachable(error) => {
-                write!(f, "The engine could not be reached: {error}.")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ActionError {}
-
-/// Docker's messages start in lowercase and lack a full stop.
-fn sentence(message: &str) -> String {
-    let message = message.trim();
-    let mut chars = message.chars();
-    let mut sentence: String = match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => return "Docker gave no reason.".to_owned(),
-    };
-    if !sentence.ends_with(['.', '!', '?']) {
-        sentence.push('.');
-    }
-    sentence
-}
-
-fn action_error(error: &BollardError) -> ActionError {
-    match error {
-        BollardError::DockerResponseServerError {
-            status_code,
-            message,
-        } => match status_code {
-            404 => ActionError::NotFound,
-            409 => ActionError::Conflict(message.clone()),
-            _ => ActionError::Other(message.clone()),
-        },
-        _ => match classify(error) {
-            ConnectError::Other(message) => ActionError::Other(message),
-            unreachable => ActionError::EngineUnreachable(unreachable),
-        },
-    }
-}
-
-/// Runs actions on the current engine. Cheap to share behind an `Arc`.
-///
-/// It connects on the first action and keeps the connection, resolving the
-/// endpoint the same way the container watcher does. A failed connection is
-/// dropped, so the next action connects again.
-#[derive(Debug, Default)]
-pub struct Actions {
-    engine: Mutex<Option<Engine>>,
-}
-
-impl Actions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Forget the connection, so the next action connects again: after the
-    /// engine went away, or to follow a changed endpoint.
-    pub fn reset(&self) {
-        *self.slot() = None;
-    }
-
+impl Client {
     /// Do `action` to the container with this id.
     ///
     /// Starting a running container, or stopping a stopped one, succeeds.
-    pub async fn perform(&self, id: &str, action: ContainerAction) -> Result<(), ActionError> {
-        let engine = self.engine().await?;
-        let result = run(&engine, id, action)
+    pub async fn perform(&self, id: &str, action: ContainerAction) -> Result<(), RequestError> {
+        self.request(async |engine| run(&engine, id, action).await)
             .await
-            .map_err(|error| action_error(&error));
-        if let Err(ActionError::EngineUnreachable(_)) = result {
-            self.reset();
-        }
-        result
-    }
-
-    async fn engine(&self) -> Result<Engine, ActionError> {
-        if let Some(engine) = self.slot().clone() {
-            return Ok(engine);
-        }
-        // Connect without holding the lock: the lock is synchronous, and two
-        // actions racing to connect only cost one extra ping.
-        let endpoint = Endpoint::resolve().map_err(ActionError::EngineUnreachable)?;
-        let engine = Engine::connect(endpoint)
-            .await
-            .map_err(ActionError::EngineUnreachable)?;
-        *self.slot() = Some(engine.clone());
-        Ok(engine)
-    }
-
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Engine>> {
-        // The slot only ever holds a whole value, so a panic elsewhere
-        // cannot leave it half-written.
-        self.engine.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -197,54 +91,11 @@ async fn run(engine: &Engine, id: &str, action: ContainerAction) -> Result<(), B
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io;
 
     use bollard::models::{ContainerCreateBody, ContainerStateStatusEnum};
 
     use super::*;
-
-    fn server_error(status_code: u16, message: &str) -> BollardError {
-        BollardError::DockerResponseServerError {
-            status_code,
-            message: message.to_owned(),
-        }
-    }
-
-    #[test]
-    fn sorts_docker_errors() {
-        assert_eq!(
-            action_error(&server_error(404, "No such container: x")),
-            ActionError::NotFound
-        );
-        assert_eq!(
-            action_error(&server_error(409, "container x is not running")),
-            ActionError::Conflict("container x is not running".to_owned())
-        );
-        assert_eq!(
-            action_error(&server_error(500, "boom")),
-            ActionError::Other("boom".to_owned())
-        );
-        let refused = BollardError::IOError {
-            err: io::Error::from(io::ErrorKind::ConnectionRefused),
-        };
-        assert_eq!(
-            action_error(&refused),
-            ActionError::EngineUnreachable(ConnectError::EngineNotRunning)
-        );
-    }
-
-    #[test]
-    fn messages_read_as_sentences() {
-        assert_eq!(
-            ActionError::Conflict("container x is not running".to_owned()).to_string(),
-            "Container x is not running."
-        );
-        assert_eq!(ActionError::Other("done.".to_owned()).to_string(), "Done.");
-        assert_eq!(
-            ActionError::Other(String::new()).to_string(),
-            "Docker gave no reason."
-        );
-    }
+    use crate::connect::Endpoint;
 
     #[test]
     fn offers_actions_by_state() {
@@ -306,7 +157,7 @@ mod tests {
             .await
             .expect("create a test container");
         let id = created.id;
-        let actions = Actions::new();
+        let actions = Client::new();
 
         let steps = [
             (Start, S::RUNNING),
@@ -334,10 +185,10 @@ mod tests {
         let removed = actions.perform(&id, Remove).await;
         let again = actions.perform(&id, Remove).await;
         assert!(
-            matches!(refused, Err(ActionError::Conflict(_))),
+            matches!(refused, Err(RequestError::Conflict(_))),
             "{refused:?}"
         );
         assert_eq!(removed, Ok(()));
-        assert_eq!(again, Err(ActionError::NotFound));
+        assert_eq!(again, Err(RequestError::NotFound));
     }
 }

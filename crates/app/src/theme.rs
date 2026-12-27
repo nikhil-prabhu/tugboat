@@ -16,7 +16,19 @@ pub const MONO_FONT: &str = gpui_cn::theme::fonts::JETBRAINS_MONO;
 // macro embeds only these SVGs, so the binary does not carry all of Lucide.
 icon_assets!(
     TugboatIcons,
-    [Ship, Container, Layers, Inbox, Unplug, CircleAlert, Trash]
+    [
+        Ship,
+        Container,
+        Layers,
+        Inbox,
+        Unplug,
+        CircleAlert,
+        Trash,
+        ScrollText,
+        ChartLine,
+        Maximize2,
+        Minimize2
+    ]
 );
 
 /// Tugboat's icons first, then gpui-component's defaults.
@@ -68,7 +80,21 @@ mod tests {
     #[test]
     fn every_icon_the_app_uses_loads() {
         let used = [
+            IconName::ArrowLeft,
+            IconName::ChartLine,
+            IconName::ChevronDown,
             IconName::CircleAlert,
+            IconName::Close,
+            IconName::Maximize2,
+            IconName::Minimize2,
+            IconName::PanelBottom,
+            IconName::PanelRight,
+            IconName::Plus,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::Info,
+            IconName::ScrollText,
+            IconName::SquareTerminal,
             IconName::EllipsisVertical,
             IconName::LoaderCircle,
             IconName::Pause,

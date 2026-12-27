@@ -106,8 +106,8 @@ impl Col {
             Col::Ports => (110., 1.5, 70.),
             Col::Status => (150., 2., 80.),
             Col::Created => (90., 0., 80.),
-            // Three small icon buttons.
-            Col::Actions => (104., 0., 104.),
+            // Four small icon buttons.
+            Col::Actions => (136., 0., 136.),
         };
         let cell = div()
             .flex_basis(px(basis))

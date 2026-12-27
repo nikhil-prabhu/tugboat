@@ -1,22 +1,41 @@
 //! Tugboat: GPUI views, state and the terminal adapter.
 
+mod action_bar;
 mod container_actions;
+mod container_detail;
 mod container_table;
 mod containers;
 mod containers_page;
 mod decorations;
+mod exec_source;
 mod runtime;
+mod terminal_panel;
+mod terminal_tabs;
 mod theme;
 mod window;
 
 use gpui_kit::*;
 
+use std::time::Duration;
+
 use crate::decorations::TitleBarStyle;
+use crate::exec_source::OpenShells;
 use crate::runtime::Tokio;
 use crate::theme::AppAssets;
 use crate::window::TugboatWindow;
 
 fn main() {
+    let runtime = match runtime::start() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("tugboat: failed to start the async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    let handle = runtime.handle().clone();
+    let shells = OpenShells::default();
+    let open_shells = shells.clone();
+
     gpui_kit::application()
         // Tugboat's icons, then gpui-component's default ones.
         .with_assets(AppAssets)
@@ -35,12 +54,12 @@ fn main() {
             // shared base theme.
             gpui_kit::init(ctx);
             theme::init(ctx); // Inter and JetBrains Mono, after the theme exists
+            // Copy, paste, scrollback and font zoom in a focused terminal.
+            // Tab and Ctrl-C reach the shell without any binding.
+            ctx.bind_keys(gpui_cn::terminal::default_key_bindings());
 
-            if let Err(error) = Tokio::init(ctx) {
-                eprintln!("tugboat: failed to start the async runtime: {error}");
-                ctx.quit();
-                return;
-            }
+            Tokio::init(ctx, handle);
+            ctx.set_global(open_shells);
 
             // GPUI keeps running after its last window closes; quit then.
             ctx.on_window_closed(|cx, _| {
@@ -52,7 +71,7 @@ fn main() {
 
             let options = TitleBarStyle::from_env().apply(WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1200.), px(760.)), ctx)),
-                window_min_size: Some(size(px(1040.), px(560.))),
+                window_min_size: Some(size(px(1080.), px(560.))),
                 // The Wayland app id, which compositors use to match the
                 // window to its desktop entry and icon.
                 app_id: Some("tugboat".into()),
@@ -68,4 +87,9 @@ fn main() {
 
             ctx.activate(true);
         });
+
+    // The event loop has ended. Docker keeps an exec running after its
+    // client goes, so hang up the shells still open, and give that a few
+    // seconds: GPUI's own quit handlers get only 200 ms.
+    shells.hang_up_all(&runtime, Duration::from_secs(3));
 }

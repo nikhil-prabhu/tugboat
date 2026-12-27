@@ -8,7 +8,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tugboat_engine::{
-    ActionError, Actions, ConnectError, Container, ContainerAction, Endpoint, WatchEvent,
+    Client, ConnectError, Container, ContainerAction, Endpoint, RequestError, WatchEvent,
     watch_containers,
 };
 
@@ -107,8 +107,9 @@ impl ContainerList {
 pub struct ContainersState {
     list: ContainerList,
     watcher: Option<Watcher>,
-    /// Runs lifecycle actions. Shared with the Tokio tasks that run them.
-    actions: Arc<Actions>,
+    /// Makes requests other than the watch: actions, inspect and exec.
+    /// Shared with the Tokio tasks that use it.
+    client: Arc<Client>,
     /// The action running on each container, by id. A container has at
     /// most one at a time; its buttons are disabled meanwhile.
     pending: HashMap<String, ContainerAction>,
@@ -121,7 +122,7 @@ pub struct ContainersState {
 pub struct ActionsFinished {
     pub action: ContainerAction,
     pub total: usize,
-    pub failures: Vec<(Target, ActionError)>,
+    pub failures: Vec<(Target, RequestError)>,
 }
 
 // Declares that this entity emits `ActionsFinished`, so views can
@@ -150,7 +151,7 @@ impl ContainersState {
         let mut state = Self {
             list: ContainerList::new(),
             watcher: None,
-            actions: Arc::new(Actions::new()),
+            client: Arc::new(Client::new()),
             pending: HashMap::new(),
         };
         state.start(cx);
@@ -161,6 +162,19 @@ impl ContainersState {
         &self.list
     }
 
+    /// The client for requests to the engine.
+    pub fn client(&self) -> &Arc<Client> {
+        &self.client
+    }
+
+    /// The container with this id, if the list has it.
+    pub fn container(&self, id: &str) -> Option<&Container> {
+        self.list
+            .containers
+            .iter()
+            .find(|container| container.id == id)
+    }
+
     /// The action running on the container with this id, if any.
     pub fn pending(&self, id: &str) -> Option<ContainerAction> {
         self.pending.get(id).copied()
@@ -168,7 +182,7 @@ impl ContainersState {
 
     /// Reconnect now instead of waiting for the next automatic retry.
     pub fn retry(&mut self, cx: &mut Context<Self>) {
-        self.actions.reset();
+        self.client.reset();
         self.start(cx);
     }
 
@@ -194,15 +208,15 @@ impl ContainersState {
 
         let total = targets.len();
         let ids: Vec<String> = targets.iter().map(|target| target.id.clone()).collect();
-        let actions = self.actions.clone();
+        let client = self.client.clone();
         // On Tokio, where bollard's requests must run: one task per
         // container, so a slow stop does not hold up the others.
         let engine_task = Tokio::handle(cx).spawn(async move {
             let mut running = JoinSet::new();
             for target in targets {
-                let actions = actions.clone();
+                let client = client.clone();
                 running.spawn(async move {
-                    let result = actions.perform(&target.id, action).await;
+                    let result = client.perform(&target.id, action).await;
                     (target, result)
                 });
             }
@@ -258,7 +272,7 @@ impl ContainersState {
                     // The next action connects afresh, to wherever the
                     // watcher reconnects.
                     if matches!(event, WatchEvent::Failed { .. }) {
-                        state.actions.reset();
+                        state.client.reset();
                     }
                     state.list.apply(event);
                     cx.notify();

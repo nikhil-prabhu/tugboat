@@ -6,12 +6,10 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::link::Link;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
@@ -21,17 +19,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tugboat_engine::{ConnectError, Container, ContainerAction, ContainerState};
 
-use crate::container_actions::{
-    self, BULK_ACTIONS, Target, applicable, delete_confirmation, failure_message,
-};
+use crate::action_bar;
+use crate::container_actions::{self, BULK_ACTIONS, Target, applicable, failure_message};
 use crate::container_table::{
     Col, Filter, ROW_HEIGHT, created_text, is_running, or_dash, published_ports, status_dot,
 };
 use crate::containers::{ActionsFinished, Connection, ContainersState};
+use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
+
+/// Emitted when a row is clicked: open the container with this id.
+pub struct OpenContainer(pub String);
+
+impl EventEmitter<OpenContainer> for ContainersPage {}
 
 pub struct ContainersPage {
     containers: Entity<ContainersState>,
+    /// Where the rows' Terminal buttons open shells.
+    terminals: Entity<TerminalPanel>,
     /// The search box's state: its text, cursor and selection. gpui-component
     /// inputs keep this in an entity so it survives re-rendering.
     search: Entity<InputState>,
@@ -46,6 +51,7 @@ pub struct ContainersPage {
 impl ContainersPage {
     pub fn new(
         containers: Entity<ContainersState>,
+        terminals: Entity<TerminalPanel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -88,6 +94,7 @@ impl ContainersPage {
 
         let mut page = Self {
             containers,
+            terminals,
             search,
             filter: Filter::default(),
             visible: Vec::new(),
@@ -130,7 +137,6 @@ impl ContainersPage {
             .collect()
     }
 
-    /// Run `action` on `targets`; deleting asks first.
     fn request(
         &mut self,
         action: ContainerAction,
@@ -138,15 +144,7 @@ impl ContainersPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if targets.is_empty() {
-            return;
-        }
-        if action == ContainerAction::Remove {
-            confirm_delete(self.containers.clone(), targets, window, cx);
-        } else {
-            self.containers
-                .update(cx, |state, cx| state.perform(action, targets, cx));
-        }
+        action_bar::request(&self.containers, action, targets, window, cx);
     }
 
     fn visible_ids(&self, cx: &App) -> Vec<String> {
@@ -258,7 +256,7 @@ impl ContainersPage {
                         Button::new(("bulk", action as usize))
                             .outline()
                             .small()
-                            .icon(action_icon(action, !applies.is_empty(), cx))
+                            .icon(action_bar::icon(action, !applies.is_empty(), cx))
                             .label(format!(
                                 "{} ({})",
                                 container_actions::label(action),
@@ -457,14 +455,33 @@ impl ContainersPage {
             .border_color(border.opacity(0.6))
             .hover(move |style| style.bg(hover))
             .when(checked, |row| row.bg(hover))
-            .child(Col::Check.cell().child(check))
+            .cursor_pointer()
+            .on_click({
+                let id = container.id.clone();
+                cx.listener(move |_, _, _, cx| cx.emit(OpenContainer(id.clone())))
+            })
+            .child(
+                // A click on the checkbox, or beside it in its cell, only
+                // checks the row.
+                Col::Check
+                    .cell()
+                    .id(("check-cell", row_ix))
+                    .on_click(stop_click)
+                    .child(check),
+            )
             .child(Col::Name.cell().child(name))
             .child(
                 Col::Id
                     .cell()
                     .child(mono(container.short_id().to_owned()).text_color(muted)),
             )
-            .child(Col::Image.cell().child(image))
+            .child(
+                Col::Image
+                    .cell()
+                    .id(("image-cell", row_ix))
+                    .on_click(stop_click)
+                    .child(image),
+            )
             .child(
                 Col::Ports
                     .cell()
@@ -483,89 +500,24 @@ impl ContainersPage {
                     .cell()
                     .child(div().text_color(muted).child(created_text(&container, now))),
             )
+            // gpui-component's buttons do not stop their clicks, so a click
+            // on one would also open the container's page: stop it here,
+            // after the button has handled it. (A click on a disabled
+            // button, or between buttons, stops here too.)
             .child(
                 Col::Actions
                     .cell()
-                    .child(self.render_actions(row_ix, &container, cx)),
+                    .id(("actions-cell", row_ix))
+                    .on_click(stop_click)
+                    .child(action_bar::buttons(
+                        row_ix,
+                        &self.containers,
+                        &self.terminals,
+                        &container,
+                        cx,
+                    )),
             );
         Some(row.into_any_element())
-    }
-
-    /// The row's buttons: the main action (start, stop or unpause), a menu
-    /// with the others, and delete. While an action runs on the container,
-    /// the main button spins and all of them are disabled.
-    fn render_actions(
-        &self,
-        row_ix: usize,
-        container: &Container,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let target = Target::from(container);
-        let busy = self.containers.read(cx).pending(&container.id).is_some();
-        // An empty slot keeps the buttons in the same place on every row.
-        let slot = || div().size(px(28.)).flex_none();
-
-        let primary = match container_actions::primary(container.state) {
-            Some(action) => {
-                let target = target.clone();
-                Button::new(("primary", row_ix))
-                    .ghost()
-                    .small()
-                    .icon(action_icon(action, !busy, cx))
-                    .tooltip(container_actions::label(action))
-                    .loading(busy)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.request(action, vec![target.clone()], window, cx);
-                    }))
-                    .into_any_element()
-            }
-            None => slot().into_any_element(),
-        };
-
-        let secondary = container_actions::secondary(container.state);
-        let more = if secondary.is_empty() {
-            slot().into_any_element()
-        } else {
-            // The menu is built when it opens, in the menu's own context, so
-            // it holds the containers entity rather than this page.
-            let containers = self.containers.clone();
-            let target = target.clone();
-            Button::new(("more", row_ix))
-                .ghost()
-                .small()
-                .icon(IconName::EllipsisVertical)
-                .tooltip("More actions")
-                .disabled(busy)
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                    secondary.iter().fold(menu, |menu, &action| {
-                        let containers = containers.clone();
-                        let target = target.clone();
-                        menu.item(
-                            PopupMenuItem::new(container_actions::label(action))
-                                .icon(Icon::new(container_actions::icon(action)))
-                                .on_click(move |_, _, cx| {
-                                    containers.update(cx, |state, cx| {
-                                        state.perform(action, vec![target.clone()], cx)
-                                    });
-                                }),
-                        )
-                    })
-                })
-                .into_any_element()
-        };
-
-        let delete = Button::new(("delete", row_ix))
-            .ghost()
-            .small()
-            .icon(IconName::Trash)
-            .tooltip("Delete")
-            .disabled(busy || !ContainerAction::Remove.is_available(container.state))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.request(ContainerAction::Remove, vec![target.clone()], window, cx);
-            }));
-
-        h_flex().gap_1().child(primary).child(more).child(delete)
     }
 
     fn render_failure(
@@ -628,69 +580,11 @@ impl Render for ContainersPage {
     }
 }
 
-/// An action's icon. Start and unpause are green and stop is red, the
-/// status colours of what they lead to, so the main buttons read at a
-/// glance; the rest stay in the text colour. A disabled button greys only
-/// its text, so a disabled button's icon is left uncoloured to grey with it.
-fn action_icon(action: ContainerAction, enabled: bool, cx: &App) -> Icon {
-    let theme = cx.theme();
-    let icon = Icon::new(container_actions::icon(action));
-    if !enabled {
-        return icon;
-    }
-    match action {
-        ContainerAction::Start | ContainerAction::Unpause => icon.text_color(theme.success),
-        ContainerAction::Stop => icon.text_color(theme.danger),
-        _ => icon,
-    }
-}
-
-/// Ask before deleting `targets`, naming each, then delete them.
-fn confirm_delete(
-    containers: Entity<ContainersState>,
-    targets: Vec<Target>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let confirmation = delete_confirmation(&targets);
-    // The builder runs on every render of the dialog, hence the clones.
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        let muted = cx.theme().muted_foreground;
-        let containers = containers.clone();
-        let targets = targets.clone();
-        alert
-            .confirm()
-            .width(px(460.))
-            .title(confirmation.title.clone())
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(v_flex().gap_0p5().children(
-                        confirmation.names.iter().map(|name| {
-                            div().font_weight(FontWeight::SEMIBOLD).child(name.clone())
-                        }),
-                    ))
-                    .children(
-                        confirmation
-                            .notes
-                            .iter()
-                            .map(|note| div().text_sm().text_color(muted).child(note.clone())),
-                    ),
-            )
-            .button_props(
-                DialogButtonProps::default()
-                    .ok_text("Delete")
-                    .ok_variant(ButtonVariant::Danger)
-                    .cancel_text("Cancel"),
-            )
-            .on_ok(move |_, _, cx| {
-                let targets = targets.clone();
-                containers.update(cx, |state, cx| {
-                    state.perform(ContainerAction::Remove, targets, cx)
-                });
-                true
-            })
-    });
+/// A click handler that keeps the click from reaching the row, which would
+/// open the container's page. Clicks bubble from the innermost element out,
+/// so this runs after the buttons inside the cell.
+fn stop_click(_: &ClickEvent, _: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
 }
 
 /// An icon in a soft circle, for empty and error states.
@@ -711,7 +605,7 @@ fn notice_icon(icon: IconName, cx: &App) -> impl IntoElement {
 }
 
 /// An icon, a title and an optional line of detail, centred in the body.
-fn notice(
+pub(crate) fn notice(
     icon: IconName,
     title: SharedString,
     detail: Option<SharedString>,
