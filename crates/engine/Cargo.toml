@@ -8,4 +8,5 @@ license.workspace = true
 
 [dependencies]
 bollard.workspace = true
+futures-util.workspace = true
 tokio.workspace = true

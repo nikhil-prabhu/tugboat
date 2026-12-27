@@ -15,6 +15,7 @@ license = "GPL-3.0-or-later"
 gpui-kit = "=0.8.1"
 gpui-cn = { version = "=0.9.0", features = ["ghostty"] }
 bollard = "0.22"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 tugboat-engine = { path = "crates/engine" }

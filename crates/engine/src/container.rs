@@ -1,0 +1,228 @@
+//! Containers as the rest of Tugboat sees them.
+
+use std::fmt;
+use std::time::{Duration, SystemTime};
+
+use bollard::models::{
+    ContainerSummary, ContainerSummaryStateEnum, PortSummary, PortSummaryTypeEnum,
+};
+
+/// The label Docker Compose puts on every container of a project.
+pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+
+/// One container, from the engine's container list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    /// The full 64-character id.
+    pub id: String,
+    /// The name without Docker's leading `/`.
+    pub name: String,
+    pub image: String,
+    pub state: ContainerState,
+    pub ports: Vec<PortMapping>,
+    /// When the container was created, if the engine said.
+    pub created: Option<SystemTime>,
+    /// The Compose project it belongs to, if any.
+    pub compose_project: Option<String>,
+}
+
+impl Container {
+    /// Map the engine's summary. Returns `None` for a summary without an id,
+    /// which the engine never sends in practice.
+    pub(crate) fn from_summary(summary: ContainerSummary) -> Option<Self> {
+        let id = summary.id?;
+        let name = summary
+            .names
+            .and_then(|names| names.into_iter().next())
+            .map(|name| name.trim_start_matches('/').to_owned())
+            .unwrap_or_else(|| id.chars().take(12).collect());
+        let created = summary
+            .created
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        let compose_project = summary
+            .labels
+            .and_then(|mut labels| labels.remove(COMPOSE_PROJECT_LABEL));
+
+        Some(Self {
+            id,
+            name,
+            image: summary.image.unwrap_or_default(),
+            state: summary
+                .state
+                .map_or(ContainerState::Unknown, ContainerState::from),
+            ports: summary
+                .ports
+                .unwrap_or_default()
+                .into_iter()
+                .map(PortMapping::from)
+                .collect(),
+            created,
+            compose_project,
+        })
+    }
+}
+
+/// The container's lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContainerState {
+    Created,
+    Running,
+    Paused,
+    Restarting,
+    Stopping,
+    Exited,
+    Removing,
+    Dead,
+    Unknown,
+}
+
+impl ContainerState {
+    /// The lowercase word Docker uses, such as `running`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Restarting => "restarting",
+            Self::Stopping => "stopping",
+            Self::Exited => "exited",
+            Self::Removing => "removing",
+            Self::Dead => "dead",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl From<ContainerSummaryStateEnum> for ContainerState {
+    fn from(state: ContainerSummaryStateEnum) -> Self {
+        match state {
+            ContainerSummaryStateEnum::CREATED => Self::Created,
+            ContainerSummaryStateEnum::RUNNING => Self::Running,
+            ContainerSummaryStateEnum::PAUSED => Self::Paused,
+            ContainerSummaryStateEnum::RESTARTING => Self::Restarting,
+            ContainerSummaryStateEnum::STOPPING => Self::Stopping,
+            ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::STOPPED => Self::Exited,
+            ContainerSummaryStateEnum::REMOVING => Self::Removing,
+            ContainerSummaryStateEnum::DEAD => Self::Dead,
+            ContainerSummaryStateEnum::EMPTY => Self::Unknown,
+        }
+    }
+}
+
+/// A container port, and where it is published on the host, if it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMapping {
+    pub host_ip: Option<String>,
+    pub host_port: Option<u16>,
+    pub container_port: u16,
+    pub protocol: &'static str,
+}
+
+impl From<PortSummary> for PortMapping {
+    fn from(port: PortSummary) -> Self {
+        Self {
+            host_ip: port.ip.filter(|ip| !ip.is_empty()),
+            host_port: port.public_port,
+            container_port: port.private_port,
+            protocol: match port.typ {
+                Some(PortSummaryTypeEnum::UDP) => "udp",
+                Some(PortSummaryTypeEnum::SCTP) => "sctp",
+                _ => "tcp",
+            },
+        }
+    }
+}
+
+impl fmt::Display for PortMapping {
+    /// As `docker ps` shows it: `0.0.0.0:8080->80/tcp`, or `80/tcp` when the
+    /// port is not published.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(host_port) = self.host_port {
+            match self.host_ip.as_deref() {
+                // IPv6 addresses need brackets before the port.
+                Some(ip) if ip.contains(':') => write!(f, "[{ip}]:{host_port}->")?,
+                Some(ip) => write!(f, "{ip}:{host_port}->")?,
+                None => write!(f, "{host_port}->")?,
+            }
+        }
+        write!(f, "{}/{}", self.container_port, self.protocol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn summary() -> ContainerSummary {
+        ContainerSummary {
+            id: Some("a".repeat(64)),
+            names: Some(vec!["/web".to_owned()]),
+            image: Some("nginx:1.29".to_owned()),
+            created: Some(1_700_000_000),
+            state: Some(ContainerSummaryStateEnum::RUNNING),
+            ports: Some(vec![PortSummary {
+                ip: Some("0.0.0.0".to_owned()),
+                private_port: 80,
+                public_port: Some(8080),
+                typ: Some(PortSummaryTypeEnum::TCP),
+            }]),
+            labels: Some(HashMap::from([(
+                COMPOSE_PROJECT_LABEL.to_owned(),
+                "shop".to_owned(),
+            )])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maps_a_summary() {
+        let container = Container::from_summary(summary()).expect("has an id");
+        assert_eq!(container.name, "web");
+        assert_eq!(container.image, "nginx:1.29");
+        assert_eq!(container.state, ContainerState::Running);
+        assert_eq!(container.ports[0].to_string(), "0.0.0.0:8080->80/tcp");
+        assert_eq!(
+            container.created,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(container.compose_project.as_deref(), Some("shop"));
+    }
+
+    #[test]
+    fn fills_gaps_in_a_sparse_summary() {
+        let container = Container::from_summary(ContainerSummary {
+            id: Some("0123456789abcdef".to_owned()),
+            ..Default::default()
+        })
+        .expect("has an id");
+        assert_eq!(container.name, "0123456789ab");
+        assert_eq!(container.state, ContainerState::Unknown);
+        assert!(container.ports.is_empty());
+        assert_eq!(container.created, None);
+        assert_eq!(container.compose_project, None);
+    }
+
+    #[test]
+    fn a_summary_without_an_id_is_dropped() {
+        assert_eq!(Container::from_summary(ContainerSummary::default()), None);
+    }
+
+    #[test]
+    fn formats_ports_like_docker_ps() {
+        let port = |host_ip: Option<&str>, host_port, protocol| PortMapping {
+            host_ip: host_ip.map(str::to_owned),
+            host_port,
+            container_port: 53,
+            protocol,
+        };
+        assert_eq!(port(None, None, "udp").to_string(), "53/udp");
+        assert_eq!(
+            port(Some("::"), Some(5353), "udp").to_string(),
+            "[::]:5353->53/udp"
+        );
+        assert_eq!(port(None, Some(5353), "tcp").to_string(), "5353->53/tcp");
+    }
+}

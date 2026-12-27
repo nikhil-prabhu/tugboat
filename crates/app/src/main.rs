@@ -1,13 +1,18 @@
 //! Tugboat: GPUI views, state and the terminal adapter.
 
-mod fake_containers;
+mod container_table;
+mod containers;
+mod runtime;
 
-use gpui_cn::terminal::{LocalTerminalOptions, Terminal, TerminalConfig, TerminalState};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
+use tugboat_engine::ConnectError;
 
-use crate::fake_containers::FakeContainers;
+use crate::container_table::ContainerTable;
+use crate::containers::{Connection, ContainersState};
+use crate::runtime::Tokio;
 
 /// The root view of the main window.
 ///
@@ -16,42 +21,119 @@ use crate::fake_containers::FakeContainers;
 /// whenever the entity is marked dirty (with `cx.notify()`) and builds a fresh
 /// tree of elements from it each frame; the view itself is long-lived.
 struct TugboatWindow {
+    /// The live container list and the connection status.
+    containers: Entity<ContainersState>,
     /// The table's state: scroll position, selection and column widths, plus
     /// the delegate that supplies the rows.
-    table: Entity<TableState<FakeContainers>>,
-    /// The terminal's state: the latest frame from the shell, its status and
-    /// its focus. The shell itself runs in a pty on another thread.
-    terminal: Entity<TerminalState>,
+    table: Entity<TableState<ContainerTable>>,
 }
 
 impl TugboatWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Child entities are created with `cx.new`. Each owns its own state
         // and can notify on its own; the window holds handles to them.
-        let table = cx.new(|cx| TableState::new(FakeContainers::new(500), window, cx));
+        let containers = cx.new(ContainersState::new);
+        let table =
+            cx.new(|cx| TableState::new(ContainerTable::new(containers.clone()), window, cx));
 
-        // The user's login shell in a local pty, picked as Ghostty picks it.
-        let terminal = cx.new(|cx| {
-            TerminalState::local(
-                LocalTerminalOptions::default(),
-                TerminalConfig::default(),
-                window,
-                cx,
-            )
-        });
-
-        // Re-render this view whenever the terminal notifies, for example
-        // when a new frame arrives or the shell exits. `detach` keeps the
+        // When the list changes, render this view again (the header and the
+        // failure screens read it), and tell the table, whose delegate reads
+        // the same entity, that its rows changed. `detach` keeps the
         // subscription alive for as long as both entities live.
-        cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
+        cx.observe(&containers, |this, _, cx| {
+            this.table.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
 
-        // Start with the keyboard in the terminal, so typing works at once.
-        // `FocusHandle` is a cheap, cloneable handle; clone it so the read
-        // borrow of `cx` ends before `focus` borrows it mutably.
-        let focus = terminal.read(cx).focus_handle().clone();
-        focus.focus(window, cx);
+        Self { containers, table }
+    }
 
-        Self { table, terminal }
+    /// The bar at the top: the app name and the endpoint in use.
+    fn render_header(&self, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let list = self.containers.read(cx).list();
+        let status = match list.connection() {
+            Connection::Connecting => "connecting…".to_owned(),
+            Connection::Connected => format!("{} containers", list.containers().len()),
+            Connection::Failed { .. } => "disconnected".to_owned(),
+        };
+        let endpoint = list.endpoint().map(ToString::to_string).unwrap_or_default();
+
+        h_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Tugboat"))
+            .child(div().text_color(theme.muted_foreground).child(endpoint))
+            .child(div().flex_1())
+            .child(div().text_color(theme.muted_foreground).child(status))
+    }
+
+    /// What fills the rest of the window, depending on the connection.
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let list = self.containers.read(cx).list();
+        match list.connection() {
+            Connection::Connecting => centered_message("Connecting to Docker…", None, cx),
+            Connection::Connected if list.containers().is_empty() => centered_message(
+                "No containers",
+                Some("Containers you create, for example with `docker run`, appear here.".into()),
+                cx,
+            ),
+            Connection::Connected => DataTable::new(&self.table).stripe(true).into_any_element(),
+            Connection::Failed { error, .. } => {
+                let host = list.endpoint().map(|e| e.host.clone()).unwrap_or_default();
+                let (title, detail) = describe_failure(error, &host);
+                self.render_failure(title, detail, cx)
+            }
+        }
+    }
+
+    fn render_failure(
+        &self,
+        title: SharedString,
+        detail: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .max_w(px(560.))
+                    .text_center()
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Tugboat keeps retrying in the background."),
+            )
+            .child(
+                // `cx.listener` turns a method-like closure into an event
+                // handler: GPUI calls it with `&mut self` of this view.
+                Button::new("retry")
+                    .primary()
+                    .label("Retry now")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.containers.update(cx, |state, cx| state.retry(cx));
+                    })),
+            )
+            .into_any_element()
     }
 }
 
@@ -60,29 +142,71 @@ impl Render for TugboatWindow {
         // `cx.theme()` reads the global theme that gpui-component and gpui-cn
         // share, so this view follows light and dark mode with the widgets.
         let theme = cx.theme();
+        let (background, foreground) = (theme.background, theme.foreground);
 
-        // Two halves of equal height. `flex_1` lets each grow into the free
-        // space, and `min_h_0` lets them shrink below their content's height,
-        // so the terminal sees a new grid size whenever the window resizes.
+        // `flex_1` lets the body grow into the space under the header, and
+        // `min_h_0` lets it shrink below its content's height, so the table
+        // scrolls instead of overflowing the window.
         v_flex()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(DataTable::new(&self.table).stripe(true)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(Terminal::new("shell", &self.terminal)),
-            )
+            .bg(background)
+            .text_color(foreground)
+            .child(self.render_header(cx))
+            .child(div().flex_1().min_h_0().child(self.render_body(cx)))
     }
+}
+
+/// A title, and optionally a line of detail, in the middle of the body.
+fn centered_message(title: &'static str, detail: Option<SharedString>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(div().text_lg().child(title))
+        .children(detail.map(|detail| div().text_color(theme.muted_foreground).child(detail)))
+        .into_any_element()
+}
+
+/// A title and an explanation for each way connecting can fail.
+fn describe_failure(error: &ConnectError, host: &str) -> (SharedString, SharedString) {
+    let (title, detail) = match error {
+        ConnectError::ContextNotFound { name } => (
+            "Docker context not found".to_owned(),
+            format!(
+                "The Docker context `{name}` is selected, by DOCKER_CONTEXT or \
+                 `docker context use`, but it does not exist. Run `docker context ls` \
+                 to see the contexts, or `docker context use default`."
+            ),
+        ),
+        ConnectError::EngineNotRunning => (
+            "The Docker Engine is not running".to_owned(),
+            format!(
+                "Nothing is answering at {host}. Start the engine, for example with \
+                 `sudo systemctl start docker`, or `systemctl --user start docker` \
+                 for rootless Docker."
+            ),
+        ),
+        ConnectError::PermissionDenied => (
+            "Permission denied on the Docker socket".to_owned(),
+            format!(
+                "Your user may not open {host}. Use rootless Docker, or ask an \
+                 administrator to add you to the `docker` group and log in again; \
+                 note that group membership is equivalent to root access. Tugboat \
+                 never asks for root."
+            ),
+        ),
+        ConnectError::UnsupportedEndpoint { host } => (
+            "This endpoint is not supported yet".to_owned(),
+            format!(
+                "Tugboat cannot connect to SSH or TLS endpoints yet ({host}). To \
+                 manage the local engine, start Tugboat with DOCKER_CONTEXT=default."
+            ),
+        ),
+        ConnectError::Other(message) => ("Cannot connect to Docker".to_owned(), message.clone()),
+    };
+    (title.into(), detail.into())
 }
 
 fn main() {
@@ -94,9 +218,11 @@ fn main() {
             gpui_kit::init(ctx);
             gpui_cn::init(ctx); // last, so it owns the shared theme
 
-            // Copy, paste, scrollback and font zoom for focused terminals.
-            // Tab and Ctrl-C reach the shell without any binding.
-            ctx.bind_keys(gpui_cn::terminal::default_key_bindings());
+            if let Err(error) = Tokio::init(ctx) {
+                eprintln!("tugboat: failed to start the async runtime: {error}");
+                ctx.quit();
+                return;
+            }
 
             // GPUI keeps running after its last window closes; quit then.
             ctx.on_window_closed(|cx, _| {
