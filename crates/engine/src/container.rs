@@ -17,8 +17,15 @@ pub struct Container {
     pub id: String,
     /// The name without Docker's leading `/`.
     pub name: String,
+    /// The image as the container names it, such as `nginx:1.29`.
     pub image: String,
+    /// The image's id, which identifies it even after it is re-tagged.
+    pub image_id: Option<String>,
+    /// The web page of the image's repository, when it has a known one.
+    pub image_page: Option<String>,
     pub state: ContainerState,
+    /// Docker's own summary, such as `Up 2 hours` or `Exited (0) 3 days ago`.
+    pub status: String,
     pub ports: Vec<PortMapping>,
     /// When the container was created, if the engine said.
     pub created: Option<SystemTime>,
@@ -27,6 +34,11 @@ pub struct Container {
 }
 
 impl Container {
+    /// The first 12 characters of the id, as `docker ps` shows it.
+    pub fn short_id(&self) -> &str {
+        self.id.get(..12).unwrap_or(&self.id)
+    }
+
     /// Map the engine's summary. Returns `None` for a summary without an id,
     /// which the engine never sends in practice.
     pub(crate) fn from_summary(summary: ContainerSummary) -> Option<Self> {
@@ -48,9 +60,13 @@ impl Container {
             id,
             name,
             image: summary.image.unwrap_or_default(),
+            image_id: summary.image_id.filter(|id| !id.is_empty()),
+            // Filled in by the watcher, which knows where images came from.
+            image_page: None,
             state: summary
                 .state
                 .map_or(ContainerState::Unknown, ContainerState::from),
+            status: summary.status.unwrap_or_default(),
             ports: summary
                 .ports
                 .unwrap_or_default()
@@ -189,6 +205,7 @@ mod tests {
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         );
         assert_eq!(container.compose_project.as_deref(), Some("shop"));
+        assert_eq!(container.short_id(), "aaaaaaaaaaaa");
     }
 
     #[test]

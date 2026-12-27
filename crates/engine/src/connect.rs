@@ -106,6 +106,12 @@ impl Engine {
         // A missing socket fails here; a stopped engine or a permission
         // problem only fails on the first request, hence the ping.
         let docker = Docker::connect_with_host(&endpoint.host).map_err(|error| classify(&error))?;
+        // bollard speaks the newest API version it knows. Agree on one the
+        // engine supports, so an older engine does not reject every request.
+        let docker = docker
+            .negotiate_version()
+            .await
+            .map_err(|error| classify(&error))?;
         docker.ping().await.map_err(|error| classify(&error))?;
         Ok(Self { docker, endpoint })
     }

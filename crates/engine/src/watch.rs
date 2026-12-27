@@ -1,14 +1,16 @@
 //! A live container list, kept up to date from the engine's event stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
-use bollard::query_parameters::{EventsOptions, ListContainersOptions};
+use bollard::models::EventMessageTypeEnum;
+use bollard::query_parameters::{EventsOptions, ListContainersOptions, ListImagesOptions};
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
 
 use crate::connect::{ConnectError, Endpoint, Engine, classify};
 use crate::container::Container;
+use crate::image_ref::{self, ImageOrigin};
 
 /// What [`watch_containers`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,10 +98,17 @@ async fn session(
         .unwrap_or(0)
         .to_string();
 
-    let containers = match list(&engine, None).await {
+    let mut images = match ImageIndex::load(&engine).await {
+        Ok(images) => images,
+        Err(error) => return SessionEnd::Failed(error),
+    };
+    let mut containers = match list(&engine, None).await {
         Ok(containers) => containers,
         Err(error) => return SessionEnd::Failed(error),
     };
+    for container in &mut containers {
+        container.image_page = images.page_for(container);
+    }
     let connected = WatchEvent::Connected {
         endpoint,
         containers,
@@ -113,7 +122,7 @@ async fn session(
         since: Some(since),
         filters: Some(HashMap::from([(
             "type".to_owned(),
-            vec!["container".to_owned()],
+            vec!["container".to_owned(), "image".to_owned()],
         )])),
         ..Default::default()
     };
@@ -123,11 +132,30 @@ async fn session(
             Ok(message) => message,
             Err(error) => return SessionEnd::Failed(classify(&error)),
         };
+        // A pulled, built, tagged or removed image can change where an
+        // image came from; containers pick that up on their next change.
+        if message.typ == Some(EventMessageTypeEnum::IMAGE) {
+            match ImageIndex::load(&engine).await {
+                Ok(loaded) => images = loaded,
+                Err(error) => return SessionEnd::Failed(error),
+            }
+            continue;
+        }
         let Some(id) = message.actor.and_then(|actor| actor.id) else {
             continue;
         };
         let update = match fetch(&engine, &id).await {
-            Ok(Some(container)) => WatchEvent::Upsert(container),
+            Ok(Some(mut container)) => {
+                // A container of an image we have not seen: list images again.
+                if !images.knows(&container) {
+                    match ImageIndex::load(&engine).await {
+                        Ok(loaded) => images = loaded,
+                        Err(error) => return SessionEnd::Failed(error),
+                    }
+                }
+                container.image_page = images.page_for(&container);
+                WatchEvent::Upsert(container)
+            }
             Ok(None) => WatchEvent::Removed(id),
             Err(error) => return SessionEnd::Failed(error),
         };
@@ -163,6 +191,50 @@ async fn fetch(engine: &Engine, id: &str) -> Result<Option<Container>, ConnectEr
         .await?
         .into_iter()
         .find(|container| container.id == id))
+}
+
+/// The engine's images: which exist, and where each came from.
+struct ImageIndex {
+    ids: HashSet<String>,
+    origins: HashMap<String, ImageOrigin>,
+}
+
+impl ImageIndex {
+    async fn load(engine: &Engine) -> Result<Self, ConnectError> {
+        let options = ListImagesOptions {
+            // Origins are reported per platform manifest.
+            manifests: true,
+            identity: true,
+            ..Default::default()
+        };
+        let images = engine
+            .docker
+            .list_images(Some(options))
+            .await
+            .map_err(|error| classify(&error))?;
+        let ids = images.iter().map(|image| image.id.clone()).collect();
+        Ok(Self {
+            ids,
+            origins: image_ref::origins(images),
+        })
+    }
+
+    /// Whether the container's image was in the list. A container whose
+    /// image id is unknown to the engine (`None`) counts as known.
+    fn knows(&self, container: &Container) -> bool {
+        container
+            .image_id
+            .as_ref()
+            .is_none_or(|id| self.ids.contains(id))
+    }
+
+    fn page_for(&self, container: &Container) -> Option<String> {
+        let origin = container
+            .image_id
+            .as_ref()
+            .and_then(|id| self.origins.get(id));
+        image_ref::image_page(&container.image, origin)
+    }
 }
 
 /// Retry delays: 1 s, doubling up to 10 s.

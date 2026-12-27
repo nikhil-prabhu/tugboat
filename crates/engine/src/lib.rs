@@ -5,6 +5,7 @@
 
 mod connect;
 mod container;
+mod image_ref;
 mod watch;
 
 pub use connect::{ConnectError, Endpoint, Engine};
