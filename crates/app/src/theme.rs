@@ -108,7 +108,9 @@ icon_assets!(
         ScrollText,
         ChartLine,
         Maximize2,
-        Minimize2
+        Minimize2,
+        Package,
+        CloudDownload
     ]
 );
 
@@ -245,6 +247,8 @@ mod tests {
             IconName::Container,
             IconName::HardDrive,
             IconName::Inbox,
+            IconName::Package,
+            IconName::CloudDownload,
             IconName::Layers,
             IconName::Network,
             IconName::Search,

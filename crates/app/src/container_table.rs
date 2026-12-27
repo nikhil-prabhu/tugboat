@@ -297,8 +297,12 @@ pub fn or_dash(text: String) -> String {
 
 /// How long ago the container was created, such as `3h ago`.
 pub fn created_text(container: &Container, now: SystemTime) -> String {
-    container
-        .created
+    age_text(container.created, now)
+}
+
+/// How long ago `created` was, such as `3d ago`, or a dash.
+pub fn age_text(created: Option<SystemTime>, now: SystemTime) -> String {
+    created
         .map(|created| {
             let age = now.duration_since(created).unwrap_or_default();
             format!("{} ago", format_age(age))

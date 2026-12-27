@@ -11,6 +11,8 @@ use gpui_kit::*;
 use crate::container_detail::{CloseDetail, ContainerDetail};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{ContainersPage, OpenContainer};
+use crate::image_actions::ImageActions;
+use crate::images_page::ImagesPage;
 use crate::terminal_panel::{Dock, PanelRequest, TerminalPanel};
 use crate::theme::MONO_FONT;
 
@@ -27,6 +29,13 @@ fn banner_muted() -> Hsla {
 
 const BANNER_HEIGHT: Pixels = px(52.);
 
+/// The pages the sidebar switches between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Containers,
+    Images,
+}
+
 /// The root view of the main window.
 ///
 /// In GPUI a *view* is any type that implements [`Render`]. It lives inside an
@@ -38,6 +47,8 @@ pub struct TugboatWindow {
     /// pages and the banner's engine status.
     containers: Entity<ContainersState>,
     containers_page: Entity<ContainersPage>,
+    images_page: Entity<ImagesPage>,
+    page: Page,
     /// The container whose page is open in place of the list, if any.
     detail: Option<Entity<ContainerDetail>>,
     /// Shells in containers, below or beside the page.
@@ -62,6 +73,10 @@ impl TugboatWindow {
         let terminals = cx.new(|cx| TerminalPanel::new(containers.clone(), cx));
         let containers_page =
             cx.new(|cx| ContainersPage::new(containers.clone(), terminals.clone(), window, cx));
+        // Pulls live here, not in the page, so they are not tied to it.
+        let image_actions = cx.new(|_| ImageActions::new(containers.clone()));
+        let images_page =
+            cx.new(|cx| ImagesPage::new(containers.clone(), image_actions, window, cx));
         // The layout follows the panel: shown, hidden, docked, maximised.
         cx.observe(&terminals, |_, _, cx| cx.notify()).detach();
         // The panel asks; the main window opens and closes its window.
@@ -89,6 +104,8 @@ impl TugboatWindow {
         Self {
             containers,
             containers_page,
+            images_page,
+            page: Page::Containers,
             detail: None,
             terminals,
             bottom_split: cx.new(|_| ResizableState::default()),
@@ -99,6 +116,7 @@ impl TugboatWindow {
     }
 
     fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Containers;
         let Some(container) = self.containers.read(cx).container(id).cloned() else {
             return;
         };
@@ -284,9 +302,10 @@ impl TugboatWindow {
     /// The page, with the terminal panel below or beside it when open. The
     /// edge between them can be dragged.
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        let page = match &self.detail {
-            Some(detail) => detail.clone().into_any_element(),
-            None => self.containers_page.clone().into_any_element(),
+        let page = match (self.page, &self.detail) {
+            (Page::Images, _) => self.images_page.clone().into_any_element(),
+            (Page::Containers, Some(detail)) => detail.clone().into_any_element(),
+            (Page::Containers, None) => self.containers_page.clone().into_any_element(),
         };
         let panel = self.terminals.read(cx);
         if !panel.is_open() {
@@ -377,11 +396,23 @@ impl TugboatWindow {
             .child(
                 SidebarMenuItem::new("Containers")
                     .icon(IconName::Container)
-                    .active(true)
+                    .active(self.page == Page::Containers)
                     // Also the way back from a container's page.
-                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = Page::Containers;
+                        this.close_detail(cx);
+                        cx.notify();
+                    })),
             )
-            .child(soon("Images", IconName::Layers))
+            .child(
+                SidebarMenuItem::new("Images")
+                    .icon(IconName::Package)
+                    .active(self.page == Page::Images)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = Page::Images;
+                        cx.notify();
+                    })),
+            )
             .child(soon("Volumes", IconName::HardDrive))
             .child(soon("Networks", IconName::Network));
 

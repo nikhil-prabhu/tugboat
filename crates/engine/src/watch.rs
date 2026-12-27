@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use crate::connect::{ConnectError, Endpoint, Engine, classify};
 use crate::container::Container;
 use crate::image_ref::{self, ImageOrigin};
+use crate::images::{Image, images_from};
 
 /// What [`watch_containers`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,9 @@ pub enum WatchEvent {
     Upsert(Container),
     /// The container with this id is gone.
     Removed(String),
+    /// The images, all of them: sent after `Connected` and whenever they
+    /// change.
+    Images(Vec<Image>),
     /// The engine cannot be reached. The watcher tries again after
     /// `retry_in`. `endpoint` is `None` when it could not even be resolved.
     Failed {
@@ -113,7 +117,12 @@ async fn session(
         endpoint,
         containers,
     };
-    if events.send(connected).await.is_err() {
+    if events.send(connected).await.is_err()
+        || events
+            .send(WatchEvent::Images(images.images.clone()))
+            .await
+            .is_err()
+    {
         return SessionEnd::ReceiverGone;
     }
     backoff.reset();
@@ -139,6 +148,13 @@ async fn session(
                 Ok(loaded) => images = loaded,
                 Err(error) => return SessionEnd::Failed(error),
             }
+            if events
+                .send(WatchEvent::Images(images.images.clone()))
+                .await
+                .is_err()
+            {
+                return SessionEnd::ReceiverGone;
+            }
             continue;
         }
         let Some(id) = message.actor.and_then(|actor| actor.id) else {
@@ -151,6 +167,13 @@ async fn session(
                     match ImageIndex::load(&engine).await {
                         Ok(loaded) => images = loaded,
                         Err(error) => return SessionEnd::Failed(error),
+                    }
+                    if events
+                        .send(WatchEvent::Images(images.images.clone()))
+                        .await
+                        .is_err()
+                    {
+                        return SessionEnd::ReceiverGone;
                     }
                 }
                 container.image_page = images.page_for(&container);
@@ -197,6 +220,7 @@ async fn fetch(engine: &Engine, id: &str) -> Result<Option<Container>, ConnectEr
 struct ImageIndex {
     ids: HashSet<String>,
     origins: HashMap<String, ImageOrigin>,
+    images: Vec<Image>,
 }
 
 impl ImageIndex {
@@ -213,9 +237,12 @@ impl ImageIndex {
             .await
             .map_err(|error| classify(&error))?;
         let ids = images.iter().map(|image| image.id.clone()).collect();
+        let origins = image_ref::origins(images.clone());
+        let list = images_from(&images, &origins);
         Ok(Self {
             ids,
-            origins: image_ref::origins(images),
+            origins,
+            images: list,
         })
     }
 

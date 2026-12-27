@@ -8,7 +8,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tugboat_engine::{
-    Client, ConnectError, Container, ContainerAction, Endpoint, RequestError, WatchEvent,
+    Client, ConnectError, Container, ContainerAction, Endpoint, Image, RequestError, WatchEvent,
     watch_containers,
 };
 
@@ -35,6 +35,8 @@ pub struct ContainerList {
     connection: Connection,
     /// Sorted by name.
     containers: Vec<Container>,
+    /// The engine's images, from the same watch.
+    images: Vec<Image>,
 }
 
 impl ContainerList {
@@ -43,6 +45,7 @@ impl ContainerList {
             endpoint: None,
             connection: Connection::Connecting,
             containers: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -56,6 +59,18 @@ impl ContainerList {
 
     pub fn containers(&self) -> &[Container] {
         &self.containers
+    }
+
+    pub fn images(&self) -> &[Image] {
+        &self.images
+    }
+
+    /// How many containers, running or not, use the image with this id.
+    pub fn containers_using(&self, image_id: &str) -> usize {
+        self.containers
+            .iter()
+            .filter(|c| c.image_id.as_deref() == Some(image_id))
+            .count()
     }
 
     fn apply(&mut self, event: WatchEvent) {
@@ -78,6 +93,7 @@ impl ContainerList {
                 self.sort();
             }
             WatchEvent::Removed(id) => self.containers.retain(|c| c.id != id),
+            WatchEvent::Images(images) => self.images = images,
             WatchEvent::Failed {
                 endpoint,
                 error,
@@ -90,6 +106,7 @@ impl ContainerList {
                 // The list may be stale by the time we reconnect, and a
                 // reconnect sends a full one, so do not show the old rows.
                 self.containers.clear();
+                self.images.clear();
             }
         }
     }
@@ -335,6 +352,39 @@ mod tests {
         assert_eq!(list.connection(), &Connection::Connected);
         assert_eq!(list.endpoint(), Some(&endpoint()));
         assert_eq!(names(&list), ["db", "web"]);
+    }
+
+    #[test]
+    fn keeps_the_images_and_counts_their_containers() {
+        let image = |id: &str| tugboat_engine::Image {
+            id: id.to_owned(),
+            tags: Vec::new(),
+            digests: Vec::new(),
+            size: 0,
+            created: None,
+            page: None,
+        };
+        let mut list = ContainerList::new();
+        let mut web = container("1", "web");
+        web.image_id = Some("sha256:a".to_owned());
+        list.apply(WatchEvent::Connected {
+            endpoint: endpoint(),
+            containers: vec![web, container("2", "db")],
+        });
+        list.apply(WatchEvent::Images(vec![
+            image("sha256:a"),
+            image("sha256:b"),
+        ]));
+        assert_eq!(list.images().len(), 2);
+        assert_eq!(list.containers_using("sha256:a"), 1);
+        assert_eq!(list.containers_using("sha256:b"), 0);
+
+        list.apply(WatchEvent::Failed {
+            endpoint: None,
+            error: ConnectError::EngineNotRunning,
+            retry_in: std::time::Duration::from_secs(1),
+        });
+        assert!(list.images().is_empty());
     }
 
     #[test]

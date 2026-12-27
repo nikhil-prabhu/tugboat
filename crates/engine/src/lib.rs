@@ -9,6 +9,7 @@ mod connect;
 mod container;
 mod exec;
 mod image_ref;
+mod images;
 mod inspect;
 mod logs;
 mod stats;
@@ -23,6 +24,7 @@ pub use container::{COMPOSE_PROJECT_LABEL, Container, ContainerState, PortMappin
 pub use exec::{
     Shell, ShellControl, ShellError, ShellInput, ShellOutput, ShellStatus, TerminalSize,
 };
+pub use images::{Image, PruneReport, PullProgress};
 pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
 pub use logs::{LogLine, LogStart, LogStream, LogTime};
 pub use stats::StatsSample;

@@ -787,7 +787,7 @@ pub(crate) fn notice(
 }
 
 /// A title and an explanation for each way connecting can fail.
-fn describe_failure(error: &ConnectError, host: &str) -> (SharedString, SharedString) {
+pub(crate) fn describe_failure(error: &ConnectError, host: &str) -> (SharedString, SharedString) {
     let (title, detail) = match error {
         ConnectError::ContextNotFound { name } => (
             "Docker context not found".to_owned(),
