@@ -3,22 +3,37 @@
 mod container_table;
 mod containers;
 mod containers_page;
+mod decorations;
 mod runtime;
+mod theme;
 mod window;
 
 use gpui_kit::*;
 
+use crate::decorations::TitleBarStyle;
 use crate::runtime::Tokio;
+use crate::theme::AppAssets;
 use crate::window::TugboatWindow;
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // Tugboat's icons, then gpui-component's default ones.
+        .with_assets(AppAssets)
         .run(|ctx| {
-            // `gpui_kit::init` already runs `gpui_kit::component::init` when
-            // the `component` feature is on, so it is not called again here.
+            // Both gpui-cn and gpui-component add a root plugin to every
+            // window, and plugins wrap the window in the order they register:
+            // the last is outermost. gpui-cn's wraps everything in a painted
+            // background, so it must sit inside gpui-component's, whose
+            // client-side frame leaves a transparent margin for its shadow.
+            // Hence gpui-cn first: it needs only gpui-base to exist.
+            gpui_kit::base::init(ctx);
+            gpui_cn::init(ctx);
+            // `gpui_kit::init` runs `gpui_kit::component::init`, which runs
+            // `gpui_base::init` again (harmless: it re-adds the same key
+            // bindings). As the later of the two, gpui-component owns the
+            // shared base theme.
             gpui_kit::init(ctx);
-            gpui_cn::init(ctx); // last, so it owns the shared theme
+            theme::init(ctx); // Inter and JetBrains Mono, after the theme exists
 
             if let Err(error) = Tokio::init(ctx) {
                 eprintln!("tugboat: failed to start the async runtime: {error}");
@@ -34,17 +49,14 @@ fn main() {
             })
             .detach();
 
-            let options = WindowOptions {
+            let options = TitleBarStyle::from_env().apply(WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1100.), px(700.)), ctx)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Tugboat".into()),
-                    ..Default::default()
-                }),
+                window_min_size: Some(size(px(960.), px(540.))),
                 // The Wayland app id, which compositors use to match the
                 // window to its desktop entry and icon.
                 app_id: Some("tugboat".into()),
                 ..Default::default()
-            };
+            });
 
             if let Err(error) = gpui_kit::open_window(options, ctx, |window, cx| {
                 cx.new(|cx| TugboatWindow::new(window, cx))
