@@ -1,0 +1,8 @@
+# Zig builds libghostty-vt, the terminal engine. ghostty-vt-sys accepts any
+# Zig 0.17.x.
+#
+# The ghostty-vt-sys build script looks for `zig` on PATH and does not read
+# this file itself: activate mise in your shell, run cargo through
+# `mise exec -- cargo ...`, or set ZIG=/path/to/zig.
+[tools]
+zig = "0.17"

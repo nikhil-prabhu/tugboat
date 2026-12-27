@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/engine", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+# gpui-cn 0.9.0 depends on gpui-kit 0.8.1. Do not upgrade gpui-kit, gpui-cn or
+# gpui-component without checking that `cargo tree -d` shows no duplicate
+# gpui-* crates.
+gpui-kit = "=0.8.1"
+gpui-cn = { version = "=0.9.0", features = ["ghostty"] }
+bollard = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+
+tugboat-engine = { path = "crates/engine" }

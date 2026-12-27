@@ -1,0 +1,11 @@
+[package]
+name = "tugboat-engine"
+description = "Docker access and domain types for Tugboat. No GPUI dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bollard.workspace = true
+tokio.workspace = true

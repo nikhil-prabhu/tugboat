@@ -1,0 +1,13 @@
+[package]
+name = "tugboat"
+description = "A fast, native Docker GUI for Linux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+gpui-cn.workspace = true
+tokio.workspace = true
+tugboat-engine.workspace = true
