@@ -696,108 +696,110 @@ pub fn open_pull_dialog(actions: Entity<ImageActions>, window: &mut Window, cx: 
             }
         }
     });
-    input.update(cx, |input, cx| input.focus(window, cx));
 
-    window.open_dialog(cx, move |dialog, _, cx| {
-        // Holding the subscription in the builder keeps it until the
-        // dialog closes.
-        let _ = &subscription;
-        let theme = cx.theme();
-        let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
-        let actions_state = actions.read(cx);
-        let has_finished = actions_state.pulls().iter().any(|pull| !pull.is_running());
-        let pulls = actions_state
-            .pulls()
-            .iter()
-            .rev()
-            .enumerate()
-            .map(|(ix, pull)| {
-                let (status, progress) = match &pull.state {
-                    PullState::Running(progress) => {
-                        let mut parts = Vec::new();
-                        if !progress.step.is_empty() {
-                            parts.push(progress.step.clone());
+    // Focus the field once the dialog is open: opening it takes the focus.
+    window.open_dialog(cx, {
+        let input = input.clone();
+        move |dialog, _, cx| {
+            // Holding the subscription in the builder keeps it until the
+            // dialog closes.
+            let _ = &subscription;
+            let theme = cx.theme();
+            let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
+            let actions_state = actions.read(cx);
+            let has_finished = actions_state.pulls().iter().any(|pull| !pull.is_running());
+            let pulls = actions_state
+                .pulls()
+                .iter()
+                .rev()
+                .enumerate()
+                .map(|(ix, pull)| {
+                    let (status, progress) = match &pull.state {
+                        PullState::Running(progress) => {
+                            let mut parts = Vec::new();
+                            if !progress.step.is_empty() {
+                                parts.push(progress.step.clone());
+                            }
+                            if progress.total > 0 {
+                                parts.push(format!(
+                                    "{} of {}",
+                                    bytes(progress.downloaded as f64),
+                                    bytes(progress.total as f64)
+                                ));
+                            }
+                            if progress.layers > 0 {
+                                parts.push(format!(
+                                    "{} of {} layers",
+                                    progress.layers_done, progress.layers
+                                ));
+                            }
+                            let status = if parts.is_empty() {
+                                "Starting…".to_owned()
+                            } else {
+                                parts.join(" · ")
+                            };
+                            let bar = Progress::new(("pull-progress", ix))
+                                .loading(progress.total == 0 && progress.layers == 0)
+                                .value(progress.fraction() * 100.);
+                            (div().text_color(muted).child(status), Some(bar))
                         }
-                        if progress.total > 0 {
-                            parts.push(format!(
-                                "{} of {}",
-                                bytes(progress.downloaded as f64),
-                                bytes(progress.total as f64)
-                            ));
+                        PullState::Done(summary) => {
+                            (div().text_color(success).child(summary.clone()), None)
                         }
-                        if progress.layers > 0 {
-                            parts.push(format!(
-                                "{} of {} layers",
-                                progress.layers_done, progress.layers
-                            ));
+                        PullState::Failed(message) => {
+                            (div().text_color(danger).child(message.clone()), None)
                         }
-                        let status = if parts.is_empty() {
-                            "Starting…".to_owned()
-                        } else {
-                            parts.join(" · ")
-                        };
-                        let bar = Progress::new(("pull-progress", ix))
-                            .loading(progress.total == 0 && progress.layers == 0)
-                            .value(progress.fraction() * 100.);
-                        (div().text_color(muted).child(status), Some(bar))
-                    }
-                    PullState::Done(summary) => {
-                        (div().text_color(success).child(summary.clone()), None)
-                    }
-                    PullState::Failed(message) => {
-                        (div().text_color(danger).child(message.clone()), None)
-                    }
-                };
-                v_flex()
-                    .gap_1p5()
-                    .py_2()
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(pull.reference.clone()),
-                    )
-                    .children(progress)
-                    .child(status.text_sm())
+                    };
+                    v_flex()
+                        .gap_1p5()
+                        .py_2()
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(pull.reference.clone()),
+                        )
+                        .children(progress)
+                        .child(status.text_sm())
+                });
+            let pulls: Vec<_> = pulls.collect();
+            let start = start.clone();
+            let pull_button = Button::new("start-pull").primary().label("Pull").on_click({
+                let input = input.clone();
+                move |_, window, cx| start(&input, window, cx)
             });
-        let pulls: Vec<_> = pulls.collect();
-        let start = start.clone();
-        let pull_button = Button::new("start-pull").primary().label("Pull").on_click({
-            let input = input.clone();
-            move |_, window, cx| start(&input, window, cx)
-        });
-        let clear = actions.clone();
+            let clear = actions.clone();
 
-        dialog.title("Pull an image").width(px(520.)).child(
-            v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&input)))
-                        .child(pull_button),
-                )
-                .child(
-                    div().text_sm().text_color(muted).child(
-                        "Without a tag, `latest` is pulled. Pulls carry on after this closes.",
-                    ),
-                )
-                .when(!pulls.is_empty(), |content| {
-                    content.child(v_flex().children(pulls))
-                })
-                .when(has_finished, |content| {
-                    content.child(
-                        h_flex().justify_end().child(
-                            Button::new("clear-pulls")
-                                .ghost()
-                                .small()
-                                .label("Clear finished")
-                                .on_click(move |_, _, cx| {
-                                    clear.update(cx, |actions, cx| actions.clear_finished(cx));
-                                }),
-                        ),
+            dialog.title("Pull an image").width(px(520.)).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&input)))
+                            .child(pull_button),
                     )
-                }),
-        )
+                    .child(div().text_sm().text_color(muted).child(
+                        "Without a tag, `latest` is pulled. Pulls carry on after this closes.",
+                    ))
+                    .when(!pulls.is_empty(), |content| {
+                        content.child(v_flex().children(pulls))
+                    })
+                    .when(has_finished, |content| {
+                        content.child(
+                            h_flex().justify_end().child(
+                                Button::new("clear-pulls")
+                                    .ghost()
+                                    .small()
+                                    .label("Clear finished")
+                                    .on_click(move |_, _, cx| {
+                                        clear.update(cx, |actions, cx| actions.clear_finished(cx));
+                                    }),
+                            ),
+                        )
+                    }),
+            )
+        }
     });
+    input.update(cx, |input, cx| input.focus(window, cx));
 }
