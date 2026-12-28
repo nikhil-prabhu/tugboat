@@ -20,6 +20,10 @@ use tugboat_engine::Network;
 use crate::container_table::{ROW_HEIGHT, age_text};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{OpenContainer, describe_failure, notice, stop_click};
+use crate::list_keys::{
+    self, DeleteRow, ListKeys, Motion, OpenRow, SelectFirst, SelectLast, SelectNext,
+    SelectPageDown, SelectPageUp, SelectPrev, mark_row,
+};
 use crate::log_buffer::thousands;
 use crate::network_table::{NetworkFilter, NetworkSort, NetworkSortColumn, clicked, network_rows};
 use crate::page_parts::{
@@ -114,6 +118,8 @@ pub struct NetworksPage {
     sort: NetworkSort,
     /// Indices into the network list of the rows shown, in order.
     rows: Vec<usize>,
+    /// The list's focus, scroll position and cursor row.
+    keys: ListKeys,
     /// How many containers each network has, by id.
     members: HashMap<String, usize>,
     /// The network whose details are shown in place of the list, by id.
@@ -140,15 +146,23 @@ impl NetworksPage {
         })
         .detach();
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filter.query = search.read(cx).value().to_string();
-                this.refresh_rows(cx);
-                cx.notify();
-            }
-        })
+        // Enter in the search box moves to the list, at its first row.
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, search, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.filter.query = search.read(cx).value().to_string();
+                    this.refresh_rows(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.focus_list(window, cx),
+                _ => {}
+            },
+        )
         .detach();
 
+        let keys = ListKeys::watched(window, cx);
         let mut page = Self {
             containers,
             actions,
@@ -156,6 +170,7 @@ impl NetworksPage {
             filter: NetworkFilter::default(),
             sort: NetworkSort::default(),
             rows: Vec::new(),
+            keys,
             members: HashMap::new(),
             open: None,
         };
@@ -177,6 +192,94 @@ impl NetworksPage {
             &self.filter,
             self.sort,
         );
+        let networks = self.containers.read(cx).list().networks();
+        let keys: Vec<&str> = self
+            .rows
+            .iter()
+            .map(|&ix| networks.get(ix).map_or("", |item| item.id.as_str()))
+            .collect();
+        self.keys.cursor.follow(&keys);
+    }
+
+    /// Open the cursor's network's details.
+    fn open_row(&mut self, _: &OpenRow, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.keys.cursor.row().and_then(|row| self.network(row, cx)) {
+            self.open = Some(item.id.clone());
+            cx.notify();
+        }
+    }
+
+    /// Whether details are shown in place of the list.
+    pub fn has_details(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Back from the details to the list.
+    fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.take().is_some() {
+            self.focus_list(window, cx);
+        }
+    }
+
+    fn row_key(&self, row: usize, cx: &App) -> String {
+        self.network(row, cx)
+            .map(|item| item.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Give the list the keyboard.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Escape: from the search box to the list; then back from details.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .search
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            self.focus_list(window, cx);
+            return;
+        }
+        self.close_details(window, cx);
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.focus(window, cx));
+    }
+
+    fn step(&mut self, motion: Motion, cx: &mut Context<Self>) {
+        if let Some(row) = self.keys.step(motion, self.rows.len()) {
+            let key = self.row_key(row, cx);
+            self.keys.cursor.set(row, key);
+            cx.notify();
+        }
+    }
+
+    /// Delete the cursor's network, unless its Delete button is disabled.
+    fn delete_row(&mut self, _: &DeleteRow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .keys
+            .cursor
+            .row()
+            .and_then(|row| self.network(row, cx))
+            .cloned()
+        else {
+            return;
+        };
+        if delete_blocker(
+            &item,
+            self.members.get(&item.id).copied().unwrap_or_default(),
+        )
+        .is_none()
+            && !self.actions.read(cx).is_removing_network(&item.id)
+        {
+            self.confirm_delete(item, window, cx);
+        }
     }
 
     /// Back to the list when the open network is deleted.
@@ -291,10 +394,15 @@ impl NetworksPage {
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 let now = SystemTime::now();
                 range
-                    .filter_map(|row| this.render_row(row, now, cx))
+                    .filter_map(|row| {
+                        let cursor = this.keys.shows_cursor(row);
+                        let element = this.render_row(row, now, cx)?;
+                        Some(mark_row(element, cursor, cx))
+                    })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.keys.scroll)
         .flex_1()
         .min_h_0();
 
@@ -356,7 +464,10 @@ impl NetworksPage {
             .border_color(border.opacity(0.6))
             .hover(move |style| style.bg(hover))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let key = this.row_key(row, cx);
+                this.keys.cursor.set(row, key);
+                this.keys.focus.focus(window, cx);
                 this.open = Some(open.clone());
                 cx.notify();
             }))
@@ -646,7 +757,8 @@ fn delete_blocker(network: &Network, members: usize) -> Option<String> {
 }
 
 impl Render for NetworksPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keys.update_focus(window, cx);
         let open = self.open.as_ref().and_then(|id| {
             self.containers
                 .read(cx)
@@ -662,13 +774,45 @@ impl Render for NetworksPage {
                 .pt_5()
                 .child(self.render_details(&network, cx))
                 .into_any_element(),
-            None => page
-                .pt_7()
-                .gap_6()
-                .child(self.render_heading(cx))
-                .child(self.render_toolbar(cx))
-                .child(div().flex_1().min_h_0().child(self.render_body(cx)))
-                .into_any_element(),
+            None => {
+                page.pt_7()
+                    .gap_6()
+                    .child(self.render_heading(cx))
+                    .child(self.render_toolbar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            // The key context and focus handle make the list's key
+                            // bindings (`list_keys`) reach the handlers here while
+                            // it has the focus. They sit on the body, which is
+                            // drawn even while the list is empty or connecting.
+                            .key_context(list_keys::CONTEXT)
+                            .track_focus(&self.keys.focus)
+                            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                                this.step(Motion::Prev, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                                this.step(Motion::Next, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
+                                this.step(Motion::First, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
+                                this.step(Motion::Last, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
+                                this.step(Motion::PageUp, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
+                                this.step(Motion::PageDown, cx)
+                            }))
+                            .on_action(cx.listener(Self::open_row))
+                            .on_action(cx.listener(Self::delete_row))
+                            .child(self.render_body(cx)),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }

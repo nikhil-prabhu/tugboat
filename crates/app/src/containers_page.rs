@@ -27,6 +27,10 @@ use crate::container_table::{
     published_ports, status_dot,
 };
 use crate::containers::{ActionsFinished, Connection, ContainersState};
+use crate::list_keys::{
+    self, CollapseRow, DeleteRow, ExpandRow, ListKeys, Motion, OpenRow, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleRow, mark_row,
+};
 use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
 
@@ -53,6 +57,8 @@ pub struct ContainersPage {
     /// Ids of the checked containers. Ids, not row numbers, so a check
     /// stays on its container when rows move.
     checked: HashSet<String>,
+    /// The list's focus, scroll position and cursor row.
+    keys: ListKeys,
 }
 
 impl ContainersPage {
@@ -75,13 +81,20 @@ impl ContainersPage {
 
         // `observe` hears every `notify`; `subscribe` hears typed events an
         // entity emits. The input emits `InputEvent::Change` on each edit.
-        cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filter.query = search.read(cx).value().to_string();
-                this.refresh_rows(cx);
-                cx.notify();
-            }
-        })
+        // Enter in the search box moves to the list, at its first row.
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, search, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.filter.query = search.read(cx).value().to_string();
+                    this.refresh_rows(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.focus_list(window, cx),
+                _ => {}
+            },
+        )
         .detach();
 
         // `subscribe_in` is `subscribe` with the window: notifications are
@@ -99,6 +112,7 @@ impl ContainersPage {
         )
         .detach();
 
+        let keys = ListKeys::watched(window, cx);
         let mut page = Self {
             containers,
             terminals,
@@ -108,6 +122,7 @@ impl ContainersPage {
             collapsed: HashSet::new(),
             sort: Sort::default(),
             checked: HashSet::new(),
+            keys,
         };
         page.refresh_rows(cx);
         page
@@ -121,6 +136,173 @@ impl ContainersPage {
         // Forget checks on containers that are gone.
         let ids: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
         self.checked.retain(|id| ids.contains(id.as_str()));
+        let keys: Vec<&str> = self
+            .rows
+            .iter()
+            .map(|row| match row {
+                Row::Project(project) => project.name.as_str(),
+                Row::Container { ix, .. } => containers.get(*ix).map_or("", |c| c.id.as_str()),
+            })
+            .collect();
+        self.keys.cursor.follow(&keys);
+    }
+
+    /// What identifies a row's item, for the cursor to follow: a
+    /// container's id, or a project's name.
+    fn row_key(&self, row: usize, cx: &App) -> String {
+        match self.rows.get(row) {
+            Some(Row::Project(project)) => project.name.clone(),
+            Some(Row::Container { ix, .. }) => self
+                .container(*ix, cx)
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    /// Give the list the keyboard.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Escape: from the search box to the list; then it clears the checks.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .search
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            self.focus_list(window, cx);
+            return;
+        }
+        if !self.checked.is_empty() {
+            self.checked.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.focus(window, cx));
+    }
+
+    fn step(&mut self, motion: Motion, cx: &mut Context<Self>) {
+        if let Some(row) = self.keys.step(motion, self.rows.len()) {
+            let key = self.row_key(row, cx);
+            self.keys.cursor.set(row, key);
+            cx.notify();
+        }
+    }
+
+    /// The containers a row stands for: its own, or its project's.
+    fn row_targets(&self, row: usize, cx: &App) -> Vec<Target> {
+        let list = self.containers.read(cx).list().containers();
+        match self.rows.get(row) {
+            Some(Row::Project(project)) => project
+                .members
+                .iter()
+                .filter_map(|&ix| list.get(ix))
+                .map(Target::from)
+                .collect(),
+            Some(Row::Container { ix, .. }) => {
+                list.get(*ix).map(Target::from).into_iter().collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn open_row(&mut self, _: &OpenRow, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.keys.cursor.row() else {
+            return;
+        };
+        match self.rows.get(row).cloned() {
+            Some(Row::Project(project)) => self.toggle_project(&project.name, cx),
+            Some(Row::Container { ix, .. }) => {
+                if let Some(id) = self.container(ix, cx).map(|c| c.id.clone()) {
+                    cx.emit(OpenContainer(id));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Check the row's containers, or uncheck them if all are checked.
+    fn toggle_row(&mut self, _: &ToggleRow, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.keys.cursor.row() else {
+            return;
+        };
+        let ids: Vec<String> = self
+            .row_targets(row, cx)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let all_checked = !ids.is_empty() && ids.iter().all(|id| self.checked.contains(id));
+        for id in ids {
+            if all_checked {
+                self.checked.remove(&id);
+            } else {
+                self.checked.insert(id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Delete the checked containers, or, with none checked, the row's.
+    fn delete_row(&mut self, _: &DeleteRow, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = if self.checked.is_empty() {
+            match self.keys.cursor.row() {
+                Some(row) => self.row_targets(row, cx),
+                None => return,
+            }
+        } else {
+            self.checked_targets(cx)
+        };
+        self.request(ContainerAction::Remove, targets, window, cx);
+    }
+
+    /// Left on a project collapses it; on a container in one, moves to it.
+    fn collapse_row(&mut self, _: &CollapseRow, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.keys.cursor.row() else {
+            return;
+        };
+        match self.rows.get(row) {
+            Some(Row::Project(project)) if !project.collapsed => {
+                let name = project.name.clone();
+                self.toggle_project(&name, cx);
+            }
+            Some(Row::Container { nested: true, .. }) => {
+                let project = self.rows[..row]
+                    .iter()
+                    .rposition(|row| matches!(row, Row::Project(_)));
+                if let Some(project) = project {
+                    let key = self.row_key(project, cx);
+                    self.keys.cursor.set(project, key);
+                    self.keys
+                        .scroll
+                        .scroll_to_item(project, ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expand_row(&mut self, _: &ExpandRow, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Row::Project(project)) = self.keys.cursor.row().and_then(|r| self.rows.get(r))
+            && project.collapsed
+        {
+            let name = project.name.clone();
+            self.toggle_project(&name, cx);
+        }
+    }
+
+    /// A click on a row puts the cursor there and the keyboard in the list.
+    fn click_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.row_key(row, cx);
+        self.keys.cursor.set(row, key);
+        self.keys.focus.focus(window, cx);
     }
 
     /// The container at `ix` in the list.
@@ -395,10 +577,14 @@ impl ContainersPage {
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 let now = SystemTime::now();
                 range
-                    .filter_map(|row_ix| this.render_row(row_ix, now, cx))
+                    .filter_map(|row_ix| {
+                        let cursor = this.keys.shows_cursor(row_ix);
+                        this.render_row(row_ix, cursor, now, cx)
+                    })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.keys.scroll)
         .flex_1()
         .min_h_0();
 
@@ -412,13 +598,15 @@ impl ContainersPage {
     fn render_row(
         &self,
         row_ix: usize,
+        cursor: bool,
         now: SystemTime,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        match self.rows.get(row_ix)?.clone() {
+        let row = match self.rows.get(row_ix)?.clone() {
             Row::Project(project) => self.render_project_row(row_ix, &project, cx),
             Row::Container { ix, nested } => self.render_container_row(row_ix, ix, nested, now, cx),
-        }
+        }?;
+        Some(mark_row(row, cursor, cx))
     }
 
     /// A Compose project: click to show or hide its containers.
@@ -503,7 +691,10 @@ impl ContainersPage {
             .cursor_pointer()
             .on_click({
                 let name = project.name.clone();
-                cx.listener(move |this, _, _, cx| this.toggle_project(&name, cx))
+                cx.listener(move |this, _, window, cx| {
+                    this.click_row(row_ix, window, cx);
+                    this.toggle_project(&name, cx);
+                })
             })
             .child(
                 Col::Check
@@ -616,7 +807,10 @@ impl ContainersPage {
             .cursor_pointer()
             .on_click({
                 let id = container.id.clone();
-                cx.listener(move |_, _, _, cx| cx.emit(OpenContainer(id.clone())))
+                cx.listener(move |this, _, window, cx| {
+                    this.click_row(row_ix, window, cx);
+                    cx.emit(OpenContainer(id.clone()));
+                })
             })
             .child(
                 // A click on the checkbox, or beside it in its cell, only
@@ -722,7 +916,8 @@ impl ContainersPage {
 }
 
 impl Render for ContainersPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keys.update_focus(window, cx);
         // `flex_1` with `min_h_0` lets the body take the height left under the
         // heading and toolbar, and shrink below its content, so the list
         // scrolls instead of overflowing the window.
@@ -734,7 +929,41 @@ impl Render for ContainersPage {
             .gap_6()
             .child(self.render_heading(cx))
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(self.render_body(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    // The key context and focus handle make the list's key
+                    // bindings (`list_keys`) reach the handlers here while
+                    // it has the focus. They sit on the body, which is
+                    // drawn even while the list is empty or connecting.
+                    .key_context(list_keys::CONTEXT)
+                    .track_focus(&self.keys.focus)
+                    .on_action(
+                        cx.listener(|this, _: &SelectPrev, _, cx| this.step(Motion::Prev, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectNext, _, cx| this.step(Motion::Next, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectFirst, _, cx| this.step(Motion::First, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectLast, _, cx| this.step(Motion::Last, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectPageUp, _, cx| this.step(Motion::PageUp, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
+                        this.step(Motion::PageDown, cx)
+                    }))
+                    .on_action(cx.listener(Self::open_row))
+                    .on_action(cx.listener(Self::toggle_row))
+                    .on_action(cx.listener(Self::delete_row))
+                    .on_action(cx.listener(Self::collapse_row))
+                    .on_action(cx.listener(Self::expand_row))
+                    .child(self.render_body(cx)),
+            )
     }
 }
 

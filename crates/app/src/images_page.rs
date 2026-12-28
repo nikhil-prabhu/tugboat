@@ -23,6 +23,10 @@ use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{describe_failure, notice};
 use crate::image_actions::{ImageActions, PullState};
 use crate::image_table::{ImageFilter, ImageSort, ImageSortColumn, image_rows, totals};
+use crate::list_keys::{
+    self, DeleteRow, ListKeys, Motion, SelectFirst, SelectLast, SelectNext, SelectPageDown,
+    SelectPageUp, SelectPrev, mark_row,
+};
 use crate::log_buffer::thousands;
 use crate::notices::Notice;
 use crate::page_parts::{containers_text, page_heading, sort_title, table_header};
@@ -102,6 +106,8 @@ pub struct ImagesPage {
     sort: ImageSort,
     /// Indices into the image list of the rows shown, in order.
     rows: Vec<usize>,
+    /// The list's focus, scroll position and cursor row.
+    keys: ListKeys,
     /// How many containers use each image, by id.
     in_use: HashMap<String, usize>,
 }
@@ -120,13 +126,20 @@ impl ImagesPage {
         })
         .detach();
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filter.query = search.read(cx).value().to_string();
-                this.refresh_rows(cx);
-                cx.notify();
-            }
-        })
+        // Enter in the search box moves to the list, at its first row.
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, search, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.filter.query = search.read(cx).value().to_string();
+                    this.refresh_rows(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.focus_list(window, cx),
+                _ => {}
+            },
+        )
         .detach();
         // Results of pulls, deletes and the prune, as notifications.
         cx.subscribe_in(&actions, window, |_, _, notice: &Notice, window, cx| {
@@ -134,6 +147,7 @@ impl ImagesPage {
         })
         .detach();
 
+        let keys = ListKeys::watched(window, cx);
         let mut page = Self {
             containers,
             actions,
@@ -141,6 +155,7 @@ impl ImagesPage {
             filter: ImageFilter::default(),
             sort: ImageSort::default(),
             rows: Vec::new(),
+            keys,
             in_use: HashMap::new(),
         };
         page.refresh_rows(cx);
@@ -161,6 +176,68 @@ impl ImagesPage {
             &self.filter,
             self.sort,
         );
+        let images = self.containers.read(cx).list().images();
+        let keys: Vec<&str> = self
+            .rows
+            .iter()
+            .map(|&ix| images.get(ix).map_or("", |item| item.id.as_str()))
+            .collect();
+        self.keys.cursor.follow(&keys);
+    }
+
+    fn row_key(&self, row: usize, cx: &App) -> String {
+        self.image(row, cx)
+            .map(|item| item.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Give the list the keyboard.
+    pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Escape: from the search box to the list.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .search
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            self.focus_list(window, cx);
+        }
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.focus(window, cx));
+    }
+
+    fn step(&mut self, motion: Motion, cx: &mut Context<Self>) {
+        if let Some(row) = self.keys.step(motion, self.rows.len()) {
+            let key = self.row_key(row, cx);
+            self.keys.cursor.set(row, key);
+            cx.notify();
+        }
+    }
+
+    /// Delete the cursor's image, unless its Delete button is disabled.
+    fn delete_row(&mut self, _: &DeleteRow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .keys
+            .cursor
+            .row()
+            .and_then(|row| self.image(row, cx))
+            .cloned()
+        else {
+            return;
+        };
+        if self.in_use.get(&item.id).copied().unwrap_or_default() == 0
+            && !self.actions.read(cx).is_removing(&item.id)
+        {
+            self.confirm_delete(item, window, cx);
+        }
     }
 
     fn image<'a>(&self, row: usize, cx: &'a App) -> Option<&'a Image> {
@@ -294,10 +371,15 @@ impl ImagesPage {
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 let now = SystemTime::now();
                 range
-                    .filter_map(|row| this.render_row(row, now, cx))
+                    .filter_map(|row| {
+                        let cursor = this.keys.shows_cursor(row);
+                        let element = this.render_row(row, now, cx)?;
+                        Some(mark_row(element, cursor, cx))
+                    })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.keys.scroll)
         .flex_1()
         .min_h_0();
 
@@ -543,7 +625,8 @@ impl ImagesPage {
 }
 
 impl Render for ImagesPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keys.update_focus(window, cx);
         v_flex()
             .size_full()
             .px_8()
@@ -552,7 +635,37 @@ impl Render for ImagesPage {
             .gap_6()
             .child(self.render_heading(cx))
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(self.render_body(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    // The key context and focus handle make the list's key
+                    // bindings (`list_keys`) reach the handlers here while
+                    // it has the focus. They sit on the body, which is
+                    // drawn even while the list is empty or connecting.
+                    .key_context(list_keys::CONTEXT)
+                    .track_focus(&self.keys.focus)
+                    .on_action(
+                        cx.listener(|this, _: &SelectPrev, _, cx| this.step(Motion::Prev, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectNext, _, cx| this.step(Motion::Next, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectFirst, _, cx| this.step(Motion::First, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectLast, _, cx| this.step(Motion::Last, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &SelectPageUp, _, cx| this.step(Motion::PageUp, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
+                        this.step(Motion::PageDown, cx)
+                    }))
+                    .on_action(cx.listener(Self::delete_row))
+                    .child(self.render_body(cx)),
+            )
     }
 }
 

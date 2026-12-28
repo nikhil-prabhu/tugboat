@@ -37,6 +37,44 @@ fn banner_muted() -> Hsla {
 
 const BANNER_HEIGHT: Pixels = px(52.);
 
+actions!(
+    tugboat,
+    [
+        /// Show the Containers page.
+        ShowContainers,
+        /// Show the Images page.
+        ShowImages,
+        /// Show the Volumes page.
+        ShowVolumes,
+        /// Show the Networks page.
+        ShowNetworks,
+        /// Show the Settings page.
+        ShowSettings,
+        /// Put the keyboard in the page's search box.
+        FocusSearch,
+        /// Leave the search box, close details, or go back to the list.
+        GoBack,
+    ]
+);
+
+/// The main window's key context.
+const KEY_CONTEXT: &str = "Tugboat";
+
+/// The window's shortcuts. None fires in a terminal (`!Terminal`), which
+/// must receive every key the shell or its programs might use.
+pub fn bind_keys(cx: &mut App) {
+    let context = Some("Tugboat && !Terminal");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-1", ShowContainers, context),
+        KeyBinding::new("ctrl-2", ShowImages, context),
+        KeyBinding::new("ctrl-3", ShowVolumes, context),
+        KeyBinding::new("ctrl-4", ShowNetworks, context),
+        KeyBinding::new("ctrl-,", ShowSettings, context),
+        KeyBinding::new("ctrl-f", FocusSearch, context),
+        KeyBinding::new("escape", GoBack, context),
+    ]);
+}
+
 /// The pages the sidebar switches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -63,6 +101,12 @@ pub struct TugboatWindow {
     networks_page: Entity<NetworksPage>,
     settings_page: Entity<SettingsPage>,
     page: Page,
+    /// The page Settings was opened from, for Escape to go back to.
+    before_settings: Page,
+    /// Focused when no page has a list to focus, so the window's key
+    /// bindings still have somewhere to start from.
+    focus: FocusHandle,
+    _focus_lost: Subscription,
     /// The container whose page is open in place of the list, if any.
     detail: Option<Entity<ContainerDetail>>,
     /// Shells in containers, below or beside the page.
@@ -158,7 +202,17 @@ impl TugboatWindow {
         )
         .detach();
 
+        // When the focused element goes away, such as a list replaced by
+        // its details, nothing has the focus and keys would reach no page:
+        // give it back to the page.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| this.focus_page(window, cx));
+        let focus = cx.focus_handle();
+        containers_page.update(cx, |page, cx| page.focus_list(window, cx));
+
         Self {
+            before_settings: Page::Containers,
+            focus,
+            _focus_lost: focus_lost,
             containers,
             containers_page,
             images_page,
@@ -175,6 +229,81 @@ impl TugboatWindow {
         }
     }
 
+    /// Give the keyboard to the page shown: its list, or the container's
+    /// page.
+    fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.page, &self.detail) {
+            (Page::Containers, Some(detail)) => {
+                let handle = detail.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }
+            (Page::Containers, None) => self
+                .containers_page
+                .update(cx, |page, cx| page.focus_list(window, cx)),
+            (Page::Images, _) => self
+                .images_page
+                .update(cx, |page, cx| page.focus_list(window, cx)),
+            // Details have no list: the window holds the keyboard, for
+            // Escape to reach it.
+            (Page::Volumes, _) if self.volumes_page.read(cx).has_details() => {
+                self.focus.focus(window, cx)
+            }
+            (Page::Networks, _) if self.networks_page.read(cx).has_details() => {
+                self.focus.focus(window, cx)
+            }
+            (Page::Volumes, _) => self
+                .volumes_page
+                .update(cx, |page, cx| page.focus_list(window, cx)),
+            (Page::Networks, _) => self
+                .networks_page
+                .update(cx, |page, cx| page.focus_list(window, cx)),
+            (Page::Settings, _) => self.focus.focus(window, cx),
+        }
+    }
+
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.page, &self.detail) {
+            (Page::Containers, None) => self
+                .containers_page
+                .update(cx, |page, cx| page.focus_search(window, cx)),
+            (Page::Images, _) => self
+                .images_page
+                .update(cx, |page, cx| page.focus_search(window, cx)),
+            (Page::Volumes, _) => self
+                .volumes_page
+                .update(cx, |page, cx| page.focus_search(window, cx)),
+            (Page::Networks, _) => self
+                .networks_page
+                .update(cx, |page, cx| page.focus_search(window, cx)),
+            // A container's page handles it itself, for its Logs tab.
+            _ => {}
+        }
+    }
+
+    /// Escape: out of the search box, then out of details, then back from
+    /// a container's page or Settings.
+    fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.page, &self.detail) {
+            (Page::Containers, Some(_)) => {
+                self.close_detail(cx);
+                self.focus_page(window, cx);
+            }
+            (Page::Containers, None) => self
+                .containers_page
+                .update(cx, |page, cx| page.escape(window, cx)),
+            (Page::Images, _) => self
+                .images_page
+                .update(cx, |page, cx| page.escape(window, cx)),
+            (Page::Volumes, _) => self
+                .volumes_page
+                .update(cx, |page, cx| page.escape(window, cx)),
+            (Page::Networks, _) => self
+                .networks_page
+                .update(cx, |page, cx| page.escape(window, cx)),
+            (Page::Settings, _) => self.show_page(self.before_settings, window, cx),
+        }
+    }
+
     fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Containers;
         let Some(container) = self.containers.read(cx).container(id).cloned() else {
@@ -186,17 +315,25 @@ impl TugboatWindow {
             cx.new(|cx| ContainerDetail::new(containers, terminals, container, window, cx));
         // The detail's back button, or the container's deletion, closes it.
         // The subscription lives as long as the detail entity.
-        cx.subscribe(&detail, |this, _, _: &CloseDetail, cx| {
-            this.close_detail(cx)
+        cx.subscribe_in(&detail, window, |this, _, _: &CloseDetail, window, cx| {
+            this.close_detail(cx);
+            this.focus_page(window, cx);
         })
         .detach();
         self.detail = Some(detail);
+        self.focus_page(window, cx);
         cx.notify();
     }
 
-    /// Switch to a page other than Containers, whose container page, if
-    /// open, stays open for the way back.
-    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+    /// Switch to a page, and give it the keyboard. A container's page, if
+    /// open, stays open for the way back; Containers again closes it.
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Containers && self.page == Page::Containers {
+            self.close_detail(cx);
+        }
+        if page == Page::Settings && self.page != Page::Settings {
+            self.before_settings = self.page;
+        }
         // The volumes are measured each time their page opens: the sizes
         // change without events.
         if page == Page::Volumes && self.page != Page::Volumes {
@@ -204,6 +341,7 @@ impl TugboatWindow {
                 .update(cx, |volumes, cx| volumes.opened(cx));
         }
         self.page = page;
+        self.focus_page(window, cx);
         cx.notify();
     }
 
@@ -351,8 +489,12 @@ impl TugboatWindow {
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)))
-            .tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Settings, window, cx)))
+            .tooltip(|window, cx| {
+                Tooltip::new("Settings")
+                    .action(&ShowSettings, None)
+                    .build(window, cx)
+            })
             .child(
                 Icon::new(IconName::Settings)
                     .size_4()
@@ -487,36 +629,42 @@ impl TugboatWindow {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let menu = SidebarMenu::new()
-            .child(
-                SidebarMenuItem::new("Containers")
-                    .icon(IconName::Container)
-                    .active(self.page == Page::Containers)
-                    // Also the way back from a container's page.
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Containers;
-                        this.close_detail(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                SidebarMenuItem::new("Images")
-                    .icon(IconName::Package)
-                    .active(self.page == Page::Images)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Images, cx))),
-            )
-            .child(
-                SidebarMenuItem::new("Volumes")
-                    .icon(IconName::HardDrive)
-                    .active(self.page == Page::Volumes)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Volumes, cx))),
-            )
-            .child(
-                SidebarMenuItem::new("Networks")
-                    .icon(IconName::Network)
-                    .active(self.page == Page::Networks)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Networks, cx))),
-            );
+        let menu =
+            SidebarMenu::new()
+                .child(
+                    SidebarMenuItem::new("Containers")
+                        .icon(IconName::Container)
+                        .active(self.page == Page::Containers)
+                        // Also the way back from a container's page.
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_detail(cx);
+                            this.show_page(Page::Containers, window, cx);
+                        })),
+                )
+                .child(
+                    SidebarMenuItem::new("Images")
+                        .icon(IconName::Package)
+                        .active(self.page == Page::Images)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_page(Page::Images, window, cx)
+                        })),
+                )
+                .child(
+                    SidebarMenuItem::new("Volumes")
+                        .icon(IconName::HardDrive)
+                        .active(self.page == Page::Volumes)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_page(Page::Volumes, window, cx)
+                        })),
+                )
+                .child(
+                    SidebarMenuItem::new("Networks")
+                        .icon(IconName::Network)
+                        .active(self.page == Page::Networks)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_page(Page::Networks, window, cx)
+                        })),
+                );
 
         let version = div()
             .px_2()
@@ -603,8 +751,30 @@ impl Render for TugboatWindow {
         // share, so this view follows light and dark mode with the widgets.
         let theme = cx.theme();
         let (background, foreground) = (theme.background, theme.foreground);
+        // The key context and actions for the window's shortcuts. Every
+        // page's focus sits inside this element, so they reach it from
+        // anywhere but a terminal.
         v_flex()
             .size_full()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &ShowContainers, window, cx| {
+                this.show_page(Page::Containers, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowImages, window, cx| {
+                this.show_page(Page::Images, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowVolumes, window, cx| {
+                this.show_page(Page::Volumes, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowNetworks, window, cx| {
+                this.show_page(Page::Networks, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.show_page(Page::Settings, window, cx)
+            }))
+            .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::go_back))
             .bg(background)
             .text_color(foreground)
             .child(self.render_banner(window, cx))

@@ -13,6 +13,7 @@ mod exec_source;
 mod image_actions;
 mod image_table;
 mod images_page;
+mod list_keys;
 mod log_buffer;
 mod log_selection;
 mod logs_view;
@@ -83,6 +84,10 @@ fn main() {
             ctx.bind_keys(gpui_cn::terminal::default_key_bindings());
             // Copy and select-all in the Logs tab.
             logs_view::bind_keys(ctx);
+            // Moving through lists, switching pages and tabs, and Escape.
+            list_keys::bind_keys(ctx);
+            window::bind_keys(ctx);
+            container_detail::bind_keys(ctx);
 
             Tokio::init(ctx, handle);
             ctx.set_global(open_shells);

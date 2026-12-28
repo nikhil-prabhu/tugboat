@@ -420,10 +420,19 @@ impl LogsView {
         cx.notify();
     }
 
+    /// Escape clears the selection; with none, it goes on to the window,
+    /// which goes back to the list.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
         if self.selection.take().is_some() {
             cx.notify();
+        } else {
+            cx.propagate();
         }
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.focus(window, cx));
     }
 
     /// Copy every row shown, and say how many.

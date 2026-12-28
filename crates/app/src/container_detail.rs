@@ -22,6 +22,7 @@ use crate::runtime::Tokio;
 use crate::stats_view::StatsView;
 use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
+use crate::window::FocusSearch;
 
 /// The tabs, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,29 @@ enum Inspection {
 /// Asks the window to go back to the list.
 pub struct CloseDetail;
 
+actions!(
+    container_detail,
+    [
+        /// Show the next tab.
+        NextTab,
+        /// Show the previous tab.
+        PrevTab,
+    ]
+);
+
+const KEY_CONTEXT: &str = "ContainerDetail";
+
+/// Ctrl+Tab and Ctrl+Page Down for the next tab, with Shift or Page Up
+/// for the previous.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-tab", NextTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-pagedown", NextTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-pageup", PrevTab, Some(KEY_CONTEXT)),
+    ]);
+}
+
 pub struct ContainerDetail {
     containers: Entity<ContainersState>,
     terminals: Entity<TerminalPanel>,
@@ -82,7 +106,15 @@ pub struct ContainerDetail {
     revealed: HashSet<String>,
     /// Set once the container is gone, so the window is told only once.
     closing: bool,
+    /// Holds the keyboard when nothing inside, such as the logs, has it.
+    focus: FocusHandle,
     _containers: Subscription,
+}
+
+impl Focusable for ContainerDetail {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl EventEmitter<CloseDetail> for ContainerDetail {}
@@ -113,6 +145,7 @@ impl ContainerDetail {
             _inspect_task: None,
             revealed: HashSet::new(),
             closing: false,
+            focus: cx.focus_handle(),
             _containers: subscription,
         };
         detail.inspect(cx);
@@ -184,6 +217,26 @@ impl ContainerDetail {
             self.tab = tab;
             self.open_tab_view(window, cx);
             cx.notify();
+        }
+    }
+
+    /// The tab `delta` places along, wrapping around.
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = DetailTab::ALL.len() as isize;
+        let current = DetailTab::ALL
+            .iter()
+            .position(|tab| *tab == self.tab)
+            .unwrap_or_default() as isize;
+        let next = DetailTab::ALL[(current + delta).rem_euclid(count) as usize];
+        self.select_tab(next, window, cx);
+        // The old tab's view, which may have had the focus, is gone.
+        self.focus.focus(window, cx);
+    }
+
+    /// Ctrl+F on the Logs tab searches the logs; elsewhere it does nothing.
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(logs) = &self.logs {
+            logs.update(cx, |logs, cx| logs.focus_search(window, cx));
         }
     }
 
@@ -440,6 +493,11 @@ impl Render for ContainerDetail {
         };
         v_flex()
             .size_full()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle_tab(-1, window, cx)))
+            .on_action(cx.listener(Self::focus_search))
             .px_8()
             .pt_5()
             .pb_4()
