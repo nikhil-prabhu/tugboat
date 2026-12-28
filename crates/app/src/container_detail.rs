@@ -305,6 +305,32 @@ impl ContainerDetail {
         )
     }
 
+    /// While Docker cannot be reached, the page shows what was last seen:
+    /// say so, rather than let it pass for current.
+    fn render_disconnected(&self, cx: &App) -> Option<impl IntoElement> {
+        let connection = self.containers.read(cx).list().connection();
+        let text = match connection {
+            Connection::Connected => return None,
+            Connection::Connecting => "Reconnecting to Docker. This is the container as last seen.",
+            Connection::Failed { .. } => {
+                "Docker can't be reached. This is the container as last seen; Tugboat keeps \
+                 retrying."
+            }
+        };
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.secondary)
+                .text_sm()
+                .child(Icon::new(IconName::Unplug).text_color(theme.warning))
+                .child(text),
+        )
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = DetailTab::ALL
             .iter()
@@ -319,7 +345,13 @@ impl ContainerDetail {
                 }
             }))
             .children(
-                DetailTab::ALL.map(|tab| Tab::new().icon(Icon::new(tab.icon())).label(tab.label())),
+                // An icon of its own makes a tab icon-only; as a prefix, it
+                // sits before the label.
+                DetailTab::ALL.map(|tab| {
+                    Tab::new()
+                        .prefix(Icon::new(tab.icon()).size_4())
+                        .label(tab.label())
+                }),
             )
     }
 
@@ -503,6 +535,7 @@ impl Render for ContainerDetail {
             .pb_4()
             .gap_5()
             .child(self.render_header(cx))
+            .children(self.render_disconnected(cx))
             .child(self.render_tabs(cx))
             .child(div().flex_1().min_h_0().child(body))
     }

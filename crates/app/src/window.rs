@@ -54,6 +54,8 @@ actions!(
         FocusSearch,
         /// Leave the search box, close details, or go back to the list.
         GoBack,
+        /// Move the keyboard from a terminal back to the page.
+        LeaveTerminal,
     ]
 );
 
@@ -72,6 +74,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", ShowSettings, context),
         KeyBinding::new("ctrl-f", FocusSearch, context),
         KeyBinding::new("escape", GoBack, context),
+        // The one shortcut that works in a terminal: the way out of one
+        // without the mouse. Shells and terminal programs do not use it.
+        KeyBinding::new("ctrl-shift-escape", LeaveTerminal, Some("Terminal")),
     ]);
 }
 
@@ -775,6 +780,9 @@ impl Render for TugboatWindow {
             }))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::go_back))
+            .on_action(
+                cx.listener(|this, _: &LeaveTerminal, window, cx| this.focus_page(window, cx)),
+            )
             .bg(background)
             .text_color(foreground)
             .child(self.render_banner(window, cx))
