@@ -15,6 +15,7 @@ mod logs;
 mod names;
 mod networks;
 mod stats;
+mod subnet;
 #[cfg(test)]
 mod testing;
 mod timestamp;
@@ -34,7 +35,8 @@ pub use images::{Image, PruneReport, PullProgress};
 pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
 pub use logs::{LogLine, LogStart, LogStream, LogTime};
 pub use names::name_problem;
-pub use networks::Network;
+pub use networks::{Network, NewNetwork};
 pub use stats::StatsSample;
+pub use subnet::{Subnet, parse_gateway};
 pub use volumes::Volume;
 pub use watch::{WatchEvent, watch_containers};

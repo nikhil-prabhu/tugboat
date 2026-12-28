@@ -115,11 +115,7 @@ impl Render for CreateVolumeForm {
         v_flex()
             .gap_4()
             .child(field("Name", input, note, cx))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-            )
+            .child(div().text_sm().text_color(cx.theme().muted_foreground))
             .children(failure(&self.submit, cx))
             .child(buttons("Create volume", &self.submit, ready, create))
     }

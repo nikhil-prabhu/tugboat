@@ -9,6 +9,7 @@ mod container_table;
 mod containers;
 mod containers_page;
 mod create_forms;
+mod create_network;
 mod create_volume;
 mod decorations;
 mod exec_source;

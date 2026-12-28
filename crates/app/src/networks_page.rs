@@ -20,12 +20,14 @@ use tugboat_engine::Network;
 use crate::container_table::{ROW_HEIGHT, age_text};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{OpenContainer, describe_failure, notice, stop_click};
+use crate::create_network;
 use crate::list_keys::{
     self, DeleteRow, ListKeys, Motion, OpenRow, SelectFirst, SelectLast, SelectNext,
     SelectPageDown, SelectPageUp, SelectPrev, mark_row,
 };
 use crate::log_buffer::thousands;
 use crate::network_table::{NetworkFilter, NetworkSort, NetworkSortColumn, clicked, network_rows};
+use crate::notices::Notice;
 use crate::page_parts::{
     badge, container_link, containers_text, date_text, detail_row, detail_section, detail_value,
     page_heading, pair_rows, sort_title, table_header,
@@ -198,7 +200,7 @@ impl NetworksPage {
             .iter()
             .map(|&ix| networks.get(ix).map_or("", |item| item.id.as_str()))
             .collect();
-        self.keys.cursor.follow(&keys);
+        self.keys.follow(&keys);
     }
 
     /// Open the cursor's network's details.
@@ -343,6 +345,39 @@ impl NetworksPage {
                         cx.notify();
                     })),
             )
+            .child(div().flex_1())
+            .child(
+                Button::new("create-network")
+                    .primary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("Create network")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
+            )
+    }
+
+    /// Open the "Create a network" dialog. Once Docker has made the
+    /// network, the list's cursor moves to it as soon as the watch lists it.
+    fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        create_network::open(
+            self.containers.clone(),
+            window,
+            cx,
+            move |created, window, cx| {
+                Notice::Info {
+                    title: "Network created".to_owned(),
+                    message: created.name.clone(),
+                }
+                .show(window, cx);
+                let id = created.id.clone();
+                let _ = page.update(cx, |page, cx| {
+                    page.keys.select_when_listed(id);
+                    page.refresh_rows(cx);
+                    page.focus_list(window, cx);
+                });
+            },
+        );
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {

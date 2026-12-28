@@ -1,14 +1,17 @@
-//! Networks: the list, and removing one.
+//! Networks: the list, creating and removing one.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::SystemTime;
 
 use bollard::errors::Error as BollardError;
-use bollard::models::Network as NetworkModel;
+use bollard::models::{Ipam, IpamConfig, Network as NetworkModel, NetworkCreateRequest};
 use bollard::query_parameters::ListNetworksOptions;
 
 use crate::client::{Client, RequestError};
 use crate::connect::Engine;
 use crate::container::COMPOSE_PROJECT_LABEL;
+use crate::subnet::Subnet;
 use crate::timestamp;
 use crate::volumes::sorted;
 
@@ -99,7 +102,63 @@ pub(crate) async fn list(engine: &Engine) -> Result<Vec<Network>, BollardError> 
     Ok(networks)
 }
 
+/// What a new network is to be: always a `bridge` network.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NewNetwork {
+    pub name: String,
+    /// Without one, Docker picks a free subnet and its gateway.
+    pub subnet: Option<Subnet>,
+    /// Inside `subnet`; without one, Docker picks the subnet's first
+    /// address.
+    pub gateway: Option<IpAddr>,
+    /// No route out of the network: its containers reach only each other.
+    pub internal: bool,
+}
+
+impl NewNetwork {
+    fn request(&self, labels: HashMap<String, String>) -> NetworkCreateRequest {
+        let ipam = self.subnet.map(|subnet| Ipam {
+            config: Some(vec![IpamConfig {
+                subnet: Some(subnet.to_string()),
+                gateway: self.gateway.map(|gateway| gateway.to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        // Docker ignores an IPv6 subnet unless IPv6 is turned on, and makes
+        // an IPv4 network instead (checked on Docker 29).
+        let ipv6 = self.subnet.is_some_and(|subnet| subnet.is_ipv6());
+        NetworkCreateRequest {
+            name: self.name.clone(),
+            driver: Some("bridge".to_owned()),
+            internal: Some(self.internal),
+            ipam,
+            enable_ipv6: ipv6.then_some(true),
+            labels: Some(labels),
+            ..Default::default()
+        }
+    }
+}
+
 impl Client {
+    /// Create the network and give back its id. Docker refuses a name
+    /// already taken, and a subnet that overlaps another network's.
+    pub async fn create_network(&self, network: &NewNetwork) -> Result<String, RequestError> {
+        self.create_labelled_network(network, HashMap::new()).await
+    }
+
+    pub(crate) async fn create_labelled_network(
+        &self,
+        network: &NewNetwork,
+        labels: HashMap<String, String>,
+    ) -> Result<String, RequestError> {
+        let request = network.request(labels);
+        let created = self
+            .request(async |engine| engine.docker.create_network(request).await)
+            .await?;
+        Ok(created.id)
+    }
+
     /// Delete the network. The engine refuses while containers are attached
     /// to it, and for its built-in networks. A network that is already gone
     /// counts as deleted.
@@ -116,10 +175,6 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use bollard::models::{Ipam, IpamConfig};
-
     use super::*;
 
     #[test]
@@ -202,5 +257,59 @@ mod tests {
         assert!(!network.subnets.is_empty());
         removed.expect("remove the test network");
         gone.expect("removing it again is fine");
+    }
+
+    /// Needs a running engine. Creates labelled networks: an internal one
+    /// with an IPv4 subnet and gateway, and one with an IPv6 subnet. It is
+    /// refused a taken name and an overlapping subnet, and deletes them.
+    #[tokio::test]
+    #[ignore = "needs a running Docker Engine"]
+    async fn creates_networks() {
+        use crate::testing::TEST_LABEL;
+
+        let engine = crate::testing::engine().await;
+        let client = Client::new();
+        let labels = || HashMap::from([(TEST_LABEL.to_owned(), "true".to_owned())]);
+        let name = format!("tugboat-test-create-{}", std::process::id());
+        let v4 = NewNetwork {
+            name: name.clone(),
+            subnet: Some(Subnet::parse("10.247.0.0/24").expect("subnet")),
+            gateway: Some("10.247.0.254".parse().expect("gateway")),
+            internal: true,
+        };
+        let v6 = NewNetwork {
+            name: format!("{name}-v6"),
+            subnet: Some(Subnet::parse("fd00:7b7b::/64").expect("subnet")),
+            ..Default::default()
+        };
+        let overlapping = NewNetwork {
+            name: format!("{name}-overlap"),
+            subnet: Some(Subnet::parse("10.247.0.0/25").expect("subnet")),
+            ..Default::default()
+        };
+
+        let created = client.create_labelled_network(&v4, labels()).await;
+        let taken = client.create_labelled_network(&v4, labels()).await;
+        let overlap = client.create_labelled_network(&overlapping, labels()).await;
+        let created_v6 = client.create_labelled_network(&v6, labels()).await;
+        let listed = list(&engine).await;
+        for id in [&created, &overlap, &created_v6].into_iter().flatten() {
+            let _ = client.remove_network(id).await;
+        }
+
+        created.expect("create the network");
+        assert!(matches!(taken, Err(RequestError::Conflict(_))), "{taken:?}");
+        assert!(overlap.is_err(), "{overlap:?}");
+        created_v6.expect("create the IPv6 network");
+        let listed = listed.expect("list networks");
+        let network = listed.iter().find(|n| n.name == name).expect("listed");
+        assert!(network.internal);
+        assert_eq!(network.subnets, ["10.247.0.0/24"]);
+        assert_eq!(network.gateways, ["10.247.0.254"]);
+        let network_v6 = listed.iter().find(|n| n.name == v6.name).expect("listed");
+        assert!(
+            network_v6.subnets.iter().any(|s| s == "fd00:7b7b::/64"),
+            "{network_v6:?}"
+        );
     }
 }
