@@ -1,10 +1,10 @@
-//! Volumes: the list, their sizes, and removing one.
+//! Volumes: the list, their sizes, creating and removing one.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
 
 use bollard::errors::Error as BollardError;
-use bollard::models::Volume as VolumeModel;
+use bollard::models::{Volume as VolumeModel, VolumeCreateRequest};
 use bollard::query_parameters::{DataUsageOptions, ListVolumesOptions, RemoveVolumeOptions};
 
 use crate::client::{Client, RequestError};
@@ -132,6 +132,48 @@ impl Client {
             .collect())
     }
 
+    /// Create a volume with the `local` driver, named `name`, or by Docker
+    /// when it is `None`, and give back its name.
+    ///
+    /// Docker answers a request for a name already taken with the existing
+    /// volume, as if it had made it; this refuses instead, so a form can
+    /// say the name is taken. Check the name with `name_problem` first:
+    /// Docker refuses a bad one too, but less plainly.
+    pub async fn create_volume(&self, name: Option<&str>) -> Result<String, RequestError> {
+        self.create_labelled_volume(name, HashMap::new()).await
+    }
+
+    pub(crate) async fn create_labelled_volume(
+        &self,
+        name: Option<&str>,
+        labels: HashMap<String, String>,
+    ) -> Result<String, RequestError> {
+        if let Some(name) = name {
+            match self
+                .request(async |engine| engine.docker.inspect_volume(name).await)
+                .await
+            {
+                Ok(_) => {
+                    return Err(RequestError::Conflict(format!(
+                        "a volume named {name} already exists"
+                    )));
+                }
+                Err(RequestError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let request = VolumeCreateRequest {
+            name: name.map(str::to_owned),
+            driver: Some("local".to_owned()),
+            labels: Some(labels),
+            ..Default::default()
+        };
+        let volume = self
+            .request(async |engine| engine.docker.create_volume(request).await)
+            .await?;
+        Ok(volume.name)
+    }
+
     /// Delete the volume and its data. The engine refuses while a container
     /// uses it, even a stopped one; this never forces. A volume that is
     /// already gone counts as deleted.
@@ -232,5 +274,33 @@ mod tests {
         assert_eq!(sizes.expect("sizes").get(&name), Some(&0));
         removed.expect("remove the test volume");
         gone.expect("removing it again is fine");
+    }
+
+    /// Needs a running engine. Creates a named and an unnamed labelled
+    /// volume, is refused a name already taken, and deletes both.
+    #[tokio::test]
+    #[ignore = "needs a running Docker Engine"]
+    async fn creates_volumes_and_refuses_a_taken_name() {
+        use crate::testing::TEST_LABEL;
+
+        let client = Client::new();
+        let labels = || HashMap::from([(TEST_LABEL.to_owned(), "true".to_owned())]);
+        let name = format!("tugboat-test-create-{}", std::process::id());
+        let named = client.create_labelled_volume(Some(&name), labels()).await;
+        let again = client.create_labelled_volume(Some(&name), labels()).await;
+        let unnamed = client.create_labelled_volume(None, labels()).await;
+
+        let removed = client.remove_volume(&name).await;
+        if let Ok(unnamed) = &unnamed {
+            let _ = client.remove_volume(unnamed).await;
+        }
+        assert_eq!(named.expect("create a named volume"), name);
+        assert!(
+            matches!(&again, Err(RequestError::Conflict(message)) if message.contains("already exists")),
+            "{again:?}"
+        );
+        let unnamed = unnamed.expect("create an unnamed volume");
+        assert!(unnamed.len() == 64 && unnamed.chars().all(|c| c.is_ascii_hexdigit()));
+        removed.expect("remove the named volume");
     }
 }

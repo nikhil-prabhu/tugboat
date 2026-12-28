@@ -20,11 +20,13 @@ use tugboat_engine::Volume;
 use crate::container_table::{ROW_HEIGHT, age_text};
 use crate::containers::{Connection, ContainersState};
 use crate::containers_page::{OpenContainer, describe_failure, notice, stop_click};
+use crate::create_volume;
 use crate::list_keys::{
     self, DeleteRow, ListKeys, Motion, OpenRow, SelectFirst, SelectLast, SelectNext,
     SelectPageDown, SelectPageUp, SelectPrev, mark_row,
 };
 use crate::log_buffer::thousands;
+use crate::notices::Notice;
 use crate::page_parts::{
     badge, container_link, containers_text, date_text, detail_row, detail_section, detail_value,
     page_heading, pair_rows, sort_title, table_header,
@@ -202,7 +204,7 @@ impl VolumesPage {
             .iter()
             .map(|&ix| volumes.get(ix).map_or("", |item| item.name.as_str()))
             .collect();
-        self.keys.cursor.follow(&keys);
+        self.keys.follow(&keys);
     }
 
     /// Open the cursor's volume's details.
@@ -387,6 +389,38 @@ impl VolumesPage {
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, _, cx| this.opened(cx))),
             )
+            .child(
+                Button::new("create-volume")
+                    .primary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("Create volume")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
+            )
+    }
+
+    /// Open the "Create a volume" dialog. Once Docker has made the volume,
+    /// the list's cursor moves to it as soon as the watch lists it.
+    fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        create_volume::open(
+            self.containers.clone(),
+            window,
+            cx,
+            move |created, window, cx| {
+                let name = created.0.clone();
+                Notice::Info {
+                    title: "Volume created".to_owned(),
+                    message: name.clone(),
+                }
+                .show(window, cx);
+                let _ = page.update(cx, |page, cx| {
+                    page.keys.select_when_listed(name);
+                    page.refresh_rows(cx);
+                    page.focus_list(window, cx);
+                });
+            },
+        );
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -12,6 +12,7 @@ mod image_ref;
 mod images;
 mod inspect;
 mod logs;
+mod names;
 mod networks;
 mod stats;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub use exec::{
 pub use images::{Image, PruneReport, PullProgress};
 pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
 pub use logs::{LogLine, LogStart, LogStream, LogTime};
+pub use names::name_problem;
 pub use networks::Network;
 pub use stats::StatsSample;
 pub use volumes::Volume;

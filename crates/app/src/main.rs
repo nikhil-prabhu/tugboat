@@ -8,6 +8,8 @@ mod container_detail;
 mod container_table;
 mod containers;
 mod containers_page;
+mod create_forms;
+mod create_volume;
 mod decorations;
 mod exec_source;
 mod image_actions;

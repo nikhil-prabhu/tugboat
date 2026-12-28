@@ -139,6 +139,9 @@ pub struct ListKeys {
     pub cursor: Cursor,
     /// Whether the list had the focus when its page last rendered.
     focused: bool,
+    /// The key of an item to put the cursor on once it is listed, such as
+    /// one just created, which the watch reports a moment later.
+    wanted: Option<String>,
 }
 
 impl ListKeys {
@@ -150,6 +153,7 @@ impl ListKeys {
             scroll: UniformListScrollHandle::new(),
             cursor: Cursor::default(),
             focused: false,
+            wanted: None,
         }
     }
 
@@ -162,6 +166,30 @@ impl ListKeys {
         cx.on_focus_out(&keys.focus, window, |_, _, _, cx| cx.notify())
             .detach();
         keys
+    }
+
+    /// Put the cursor on the item with `key` when it next appears in the
+    /// rows given to `follow`. A newer call replaces an older one.
+    pub fn select_when_listed(&mut self, key: String) {
+        self.wanted = Some(key);
+    }
+
+    /// After the rows change, given each row's key: the cursor follows its
+    /// item (`Cursor::follow`), or moves to the item asked for with
+    /// `select_when_listed` once it is there, scrolled into view.
+    pub fn follow(&mut self, keys: &[&str]) {
+        let wanted = self
+            .wanted
+            .as_deref()
+            .and_then(|wanted| keys.iter().position(|key| *key == wanted));
+        match wanted {
+            Some(row) => {
+                self.wanted = None;
+                self.cursor.set(row, keys[row].to_owned());
+                self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+            None => self.cursor.follow(keys),
+        }
     }
 
     /// Note whether the list has the focus. Call it as the page renders:
