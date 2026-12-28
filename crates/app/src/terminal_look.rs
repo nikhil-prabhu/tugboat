@@ -137,9 +137,11 @@ fn config_line(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value))
 }
 
-/// Read the Ghostty config in `ghostty_folder` (`config`, then
-/// `config.ghostty`), and every file it includes with `config-file`, after
-/// the file that names it, as Ghostty does. Later values win.
+/// Read the Ghostty config in `ghostty_folder` as Ghostty 1.4 does (checked
+/// with `ghostty +show-config`): `config`, the older name, then
+/// `config.ghostty`, then the files they include with `config-file`, in the
+/// order named, after both. Later values win. Ghostty reads no system-wide
+/// config (`$XDG_CONFIG_DIRS`).
 pub fn read_ghostty_config(ghostty_folder: &Path) -> GhosttyConfig {
     let mut config = GhosttyConfig::default();
     let mut pending: Vec<(PathBuf, bool)> = ["config", "config.ghostty"]
@@ -186,8 +188,8 @@ pub fn read_ghostty_config(ghostty_folder: &Path) -> GhosttyConfig {
         config.text.push_str(&text);
         config.text.push('\n');
         config.files.push(path);
-        // Included files load after this one, before the files after it.
-        pending.splice(0..0, includes);
+        // Included files load after every file already queued.
+        pending.extend(includes);
     }
     config
 }
@@ -558,6 +560,29 @@ mod tests {
         assert_eq!(config.font_size, Some(11.));
         assert!(config.sets_colors);
         assert!(config.problems.is_empty());
+        let _ = std::fs::remove_dir_all(&ghostty);
+    }
+
+    #[test]
+    fn includes_load_after_both_main_files() {
+        // As Ghostty 1.4 reads it: 20, from `config`'s include, wins over
+        // `config.ghostty`, and `config.ghostty` over `config`.
+        let ghostty = folder("ghostty-order");
+        std::fs::write(
+            ghostty.join("config"),
+            "font-size = 11\nconfig-file = inc\n",
+        )
+        .unwrap();
+        std::fs::write(ghostty.join("inc"), "font-size = 20\n").unwrap();
+        std::fs::write(ghostty.join("config.ghostty"), "font-size = 13\n").unwrap();
+        let config = read_ghostty_config(&ghostty);
+        assert_eq!(config.font_size, Some(20.));
+        let names: Vec<_> = config.files.iter().filter_map(|f| f.file_name()).collect();
+        assert_eq!(names, ["config", "config.ghostty", "inc"]);
+
+        std::fs::remove_file(ghostty.join("inc")).unwrap();
+        std::fs::write(ghostty.join("config"), "font-size = 11\n").unwrap();
+        assert_eq!(read_ghostty_config(&ghostty).font_size, Some(13.));
         let _ = std::fs::remove_dir_all(&ghostty);
     }
 

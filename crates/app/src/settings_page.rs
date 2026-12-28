@@ -247,7 +247,7 @@ impl SettingsPage {
             )
             .default_value(false),
         )
-        .description("Use the theme and font from ~/.config/ghostty/config.");
+        .description("Use the theme and font from Ghostty's config.");
 
         let picker = self.theme_picker.clone();
         let theme = SettingItem::new(
