@@ -31,6 +31,7 @@ use crate::list_keys::{
     self, CollapseRow, DeleteRow, ExpandRow, ListKeys, Motion, OpenRow, SelectFirst, SelectLast,
     SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleRow, mark_row,
 };
+use crate::run_container::{self, ContainerStarted};
 use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
 
@@ -438,6 +439,16 @@ impl ContainersPage {
                     })),
             )
             .child(div().flex_1())
+            .when(checked == 0, |toolbar| {
+                toolbar.child(
+                    Button::new("new-container")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("New container")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_run(window, cx))),
+                )
+            })
             .when(checked > 0, |toolbar| {
                 let targets = self.checked_targets(cx);
                 toolbar
@@ -463,6 +474,21 @@ impl ContainersPage {
                             }))
                     }))
             })
+    }
+
+    /// Open the "Run a container" dialog, to type an image in. The
+    /// container's page opens once it has started.
+    fn open_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        run_container::open(
+            self.containers.clone(),
+            None,
+            window,
+            cx,
+            move |ContainerStarted(id), _, cx| {
+                let _ = page.update(cx, |_, cx| cx.emit(OpenContainer(id.clone())));
+            },
+        );
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {

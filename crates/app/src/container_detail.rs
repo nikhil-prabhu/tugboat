@@ -20,6 +20,7 @@ use crate::logs_view::LogsView;
 use crate::page_parts::{detail_row, detail_section, detail_value, pair_rows};
 use crate::runtime::Tokio;
 use crate::stats_view::StatsView;
+use crate::stop_notes::stop_note;
 use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
 use crate::window::FocusSearch;
@@ -331,6 +332,51 @@ impl ContainerDetail {
         )
     }
 
+    /// Why the container is not running, once its inspection is in: how
+    /// it ended and what that usually means (`stop_notes`).
+    fn render_stop_note(&self, cx: &App) -> Option<impl IntoElement> {
+        let Inspection::Loaded(details) = &self.inspection else {
+            return None;
+        };
+        // An inspection from before the latest change says nothing about
+        // it: wait for the new one.
+        let current = self.inspected_for.as_ref().is_some_and(|(state, status)| {
+            *state == self.container.state && *status == self.container.status
+        });
+        if !current {
+            return None;
+        }
+        let note = stop_note(self.container.state, details)?;
+        let theme = cx.theme();
+        let (icon, color) = if note.alarming {
+            (IconName::CircleAlert, theme.warning)
+        } else {
+            (IconName::Info, theme.muted_foreground)
+        };
+        Some(
+            h_flex()
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.secondary)
+                .text_sm()
+                .child(Icon::new(icon).text_color(color).mt_0p5())
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(note.title))
+                        .children(
+                            note.detail.map(|detail| {
+                                div().text_color(theme.muted_foreground).child(detail)
+                            }),
+                        ),
+                ),
+        )
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = DetailTab::ALL
             .iter()
@@ -536,6 +582,7 @@ impl Render for ContainerDetail {
             .gap_5()
             .child(self.render_header(cx))
             .children(self.render_disconnected(cx))
+            .children(self.render_stop_note(cx))
             .child(self.render_tabs(cx))
             .child(div().flex_1().min_h_0().child(body))
     }

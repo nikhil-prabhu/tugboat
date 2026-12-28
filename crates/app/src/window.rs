@@ -114,6 +114,8 @@ pub struct TugboatWindow {
     _focus_lost: Subscription,
     /// The container whose page is open in place of the list, if any.
     detail: Option<Entity<ContainerDetail>>,
+    /// A container to open once the watch lists it, such as one just run.
+    pending_detail: Option<String>,
     /// Shells in containers, below or beside the page.
     terminals: Entity<TerminalPanel>,
     /// The sizes of the page and the panel, one state per side, so each
@@ -184,12 +186,29 @@ impl TugboatWindow {
         .detach();
 
         // The banner shows the connection, so render again when it changes.
-        cx.observe(&containers, |_, _, cx| cx.notify()).detach();
+        // A container waiting to be opened opens once it is listed.
+        cx.observe_in(&containers, window, |this, containers, window, cx| {
+            let listed = this
+                .pending_detail
+                .as_deref()
+                .is_some_and(|id| containers.read(cx).container(id).is_some());
+            if listed && let Some(id) = this.pending_detail.take() {
+                this.open_detail(&id, window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
 
         // A click on a row, or on a container in a volume's or network's
         // details, opens that container's page.
         cx.subscribe_in(
             &containers_page,
+            window,
+            |this, _, OpenContainer(id), window, cx| this.open_detail(id, window, cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &images_page,
             window,
             |this, _, OpenContainer(id), window, cx| this.open_detail(id, window, cx),
         )
@@ -226,6 +245,7 @@ impl TugboatWindow {
             settings_page,
             page: Page::Containers,
             detail: None,
+            pending_detail: None,
             terminals,
             bottom_split: cx.new(|_| ResizableState::default()),
             right_split: cx.new(|_| ResizableState::default()),
@@ -312,8 +332,13 @@ impl TugboatWindow {
     fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Containers;
         let Some(container) = self.containers.read(cx).container(id).cloned() else {
+            // Not listed yet: one just run, which the watch reports a
+            // moment later. It opens then.
+            self.pending_detail = Some(id.to_owned());
+            cx.notify();
             return;
         };
+        self.pending_detail = None;
         self.close_detail(cx);
         let (containers, terminals) = (self.containers.clone(), self.terminals.clone());
         let detail =

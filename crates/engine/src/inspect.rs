@@ -2,6 +2,7 @@
 //! Tugboat's own types.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bollard::models::ContainerInspectResponse;
 
@@ -24,6 +25,14 @@ pub struct ContainerDetails {
     pub exit_code: Option<i64>,
     /// Why the container failed to start, when it did.
     pub error: Option<String>,
+    /// How long it ran, from its last start to when it stopped; `None`
+    /// while it runs, or when it never started.
+    pub ran_for: Option<Duration>,
+    /// Whether the kernel stopped it for running out of memory.
+    pub oom_killed: bool,
+    /// Whether its input is kept open (`docker run -i`), so a shell waits
+    /// for input instead of exiting at once.
+    pub open_stdin: bool,
     /// Such as `unless-stopped` or `on-failure (max 5)`.
     pub restart_policy: Option<String>,
     pub restart_count: i64,
@@ -194,6 +203,9 @@ impl ContainerDetails {
             finished: state.finished_at.as_deref().and_then(docker_time),
             exit_code: state.exit_code,
             error: non_empty(state.error),
+            ran_for: ran_for(state.started_at.as_deref(), state.finished_at.as_deref()),
+            oom_killed: state.oom_killed.unwrap_or_default(),
+            open_stdin: config.open_stdin.unwrap_or_default(),
             restart_policy,
             restart_count: inspect.restart_count.unwrap_or_default(),
             working_dir: non_empty(config.working_dir),
@@ -206,6 +218,13 @@ impl ContainerDetails {
             labels: labels.into_iter().collect(),
         }
     }
+}
+
+/// The time from `started` to `finished`, when both are set and in order.
+fn ran_for(started: Option<&str>, finished: Option<&str>) -> Option<Duration> {
+    let started = crate::timestamp::parse(started?)?;
+    let finished = crate::timestamp::parse(finished?)?;
+    finished.duration_since(started).ok()
 }
 
 /// Docker's RFC 3339 time, such as `2026-12-27T13:20:40.123456789Z`, as
@@ -327,6 +346,8 @@ mod tests {
         assert_eq!(details.started.as_deref(), Some("2026-12-27 13:20:40 UTC"));
         assert_eq!(details.finished, None);
         assert_eq!(details.error, None);
+        assert_eq!(details.ran_for, None);
+        assert!(!details.oom_killed && !details.open_stdin);
         assert_eq!(details.working_dir, None);
         assert_eq!(
             details.restart_policy.as_deref(),
@@ -360,5 +381,17 @@ mod tests {
             ]
         );
         assert_eq!(details.labels[0].0, "a");
+    }
+
+    #[test]
+    fn measures_how_long_it_ran() {
+        let ran = |started, finished| super::ran_for(Some(started), Some(finished));
+        assert_eq!(
+            ran("2026-12-27T13:20:40Z", "2026-12-27T13:20:42.5Z"),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(ran("2026-12-27T13:20:40Z", "0001-01-01T00:00:00Z"), None);
+        // Started again since it last stopped.
+        assert_eq!(ran("2026-12-27T13:20:40Z", "2026-12-27T13:00:00Z"), None);
     }
 }

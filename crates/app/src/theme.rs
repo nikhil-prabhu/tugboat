@@ -83,7 +83,8 @@ icon_assets!(
         Package,
         CloudDownload,
         Copy,
-        Settings
+        Settings,
+        FolderOpen
     ]
 );
 
@@ -311,6 +312,7 @@ mod tests {
             IconName::WindowMaximize,
             IconName::WindowMinimize,
             IconName::WindowRestore,
+            IconName::FolderOpen,
         ];
         for icon in used {
             let path = icon.path();

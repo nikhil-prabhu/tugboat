@@ -20,7 +20,7 @@ use tugboat_engine::Image;
 
 use crate::container_table::{ROW_HEIGHT, age_text, image_chip};
 use crate::containers::{Connection, ContainersState};
-use crate::containers_page::{describe_failure, notice};
+use crate::containers_page::{OpenContainer, describe_failure, notice};
 use crate::image_actions::{ImageActions, PullState};
 use crate::image_table::{ImageFilter, ImageSort, ImageSortColumn, image_rows, totals};
 use crate::list_keys::{
@@ -30,6 +30,7 @@ use crate::list_keys::{
 use crate::log_buffer::thousands;
 use crate::notices::Notice;
 use crate::page_parts::{containers_text, page_heading, sort_title, table_header};
+use crate::run_container::{self, ContainerStarted};
 use crate::stats_history::bytes;
 use crate::theme::MONO_FONT;
 
@@ -82,7 +83,7 @@ impl ImageCol {
             Self::Size => (100., 0., 90.),
             Self::Created => (90., 0., 80.),
             Self::InUse => (130., 1., 100.),
-            Self::Actions => (72., 0., 72.),
+            Self::Actions => (104., 0., 104.),
         };
         let cell = div()
             .flex_basis(px(basis))
@@ -111,6 +112,9 @@ pub struct ImagesPage {
     /// How many containers use each image, by id.
     in_use: HashMap<String, usize>,
 }
+
+// A container run from an image opens its page.
+impl EventEmitter<OpenContainer> for ImagesPage {}
 
 impl ImagesPage {
     pub fn new(
@@ -461,6 +465,21 @@ impl ImagesPage {
             0 => "Delete".to_owned(),
             _ => format!("Used by {use_text}; delete those first"),
         };
+        // By its first tag, or by id when it has none.
+        let reference = image
+            .tags
+            .first()
+            .cloned()
+            .unwrap_or_else(|| image.id.clone());
+        let run = Button::new(("run-image", row))
+            .ghost()
+            .small()
+            // Green, as Start is on the Containers page.
+            .icon(Icon::new(IconName::Play).text_color(cx.theme().success))
+            .tooltip("Run a container")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_run(Some(reference.clone()), window, cx);
+            }));
         let delete = Button::new(("delete-image", row))
             .ghost()
             .small()
@@ -504,6 +523,7 @@ impl ImagesPage {
                 ImageCol::Actions.cell().child(
                     h_flex()
                         .gap_1()
+                        .child(run)
                         .child(match pull_again {
                             Some(button) => button.into_any_element(),
                             None => div().size(px(28.)).flex_none().into_any_element(),
@@ -512,6 +532,21 @@ impl ImagesPage {
                 ),
             );
         Some(row.into_any_element())
+    }
+
+    /// Open the "Run a container" dialog for `image`. The container's page
+    /// opens once it has started.
+    fn open_run(&mut self, image: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        run_container::open(
+            self.containers.clone(),
+            image,
+            window,
+            cx,
+            move |ContainerStarted(id), _, cx| {
+                let _ = page.update(cx, |_, cx| cx.emit(OpenContainer(id.clone())));
+            },
+        );
     }
 
     fn confirm_delete(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {

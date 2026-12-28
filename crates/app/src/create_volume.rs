@@ -108,7 +108,7 @@ impl Render for CreateVolumeForm {
         let ready = problem.is_none();
         let note = match problem {
             Some(problem) => Note::Problem(problem),
-            None => Note::Hint("Optional. Letters, digits, and _ . -"),
+            None => Note::Hint("Optional. Letters, digits, and _ . -".into()),
         };
         let input = Input::new(&self.name).disabled(self.submit.is_creating());
         let create = cx.listener(|this, _, window, cx| this.create(window, cx));

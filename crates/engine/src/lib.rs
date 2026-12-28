@@ -14,6 +14,7 @@ mod inspect;
 mod logs;
 mod names;
 mod networks;
+mod run;
 mod stats;
 mod subnet;
 #[cfg(test)]
@@ -36,6 +37,10 @@ pub use inspect::{ContainerDetails, MountDetails, NetworkDetails, PortDetails};
 pub use logs::{LogLine, LogStart, LogStream, LogTime};
 pub use names::name_problem;
 pub use networks::{Network, NewNetwork};
+pub use run::{
+    ImageDefaults, MountSource, NewContainer, NewMount, Protocol, PublishedPort, Restart,
+    is_bare_shell, join_command, split_command,
+};
 pub use stats::StatsSample;
 pub use subnet::{Subnet, parse_gateway};
 pub use volumes::Volume;

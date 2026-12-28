@@ -183,13 +183,13 @@ impl Render for CreateNetworkForm {
         let checked = self.check(cx);
         let ready = checked.network(self.internal).is_some();
         let creating = self.submit.is_creating();
-        let note = |result: Result<(), String>, hint| match result {
-            Ok(()) => Note::Hint(hint),
+        let note = |result: Result<(), String>, hint: &'static str| match result {
+            Ok(()) => Note::Hint(hint.into()),
             Err(problem) => Note::Problem(problem),
         };
         let name_note = match checked.name {
             Err(Some(problem)) => Note::Problem(problem),
-            _ => Note::Hint("Required."),
+            _ => Note::Hint("Required.".into()),
         };
         let subnet_note = note(
             checked.subnet.map(drop),
@@ -254,11 +254,7 @@ impl Render for CreateNetworkForm {
                             .child("No outside access: its containers reach only each other."),
                     ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-            )
+            .child(div().text_sm().text_color(muted))
             .children(failure(&self.submit, cx))
             .child(buttons("Create network", &self.submit, ready, create))
     }

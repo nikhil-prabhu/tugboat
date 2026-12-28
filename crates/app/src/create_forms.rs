@@ -27,7 +27,7 @@ impl Submit {
 
 /// What to show under a field.
 pub enum Note {
-    Hint(&'static str),
+    Hint(SharedString),
     /// Why the value is refused.
     Problem(String),
 }
@@ -36,7 +36,7 @@ pub enum Note {
 pub fn field(label: &'static str, control: impl IntoElement, note: Note, cx: &App) -> Div {
     let theme = cx.theme();
     let (text, color) = match note {
-        Note::Hint(hint) => (SharedString::from(hint), theme.muted_foreground),
+        Note::Hint(hint) => (hint, theme.muted_foreground),
         Note::Problem(problem) => (SharedString::from(problem), theme.danger),
     };
     v_flex()
