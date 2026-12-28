@@ -17,7 +17,7 @@ use crate::networks_page::NetworksPage;
 use crate::notices::Notice;
 use crate::resource_actions::ResourceActions;
 use crate::terminal_panel::{Dock, PanelRequest, TerminalPanel};
-use crate::theme::MONO_FONT;
+use crate::theme::{self, MONO_FONT};
 use crate::volumes_page::VolumesPage;
 
 /// The banner is black in light and dark mode alike.
@@ -75,6 +75,8 @@ pub struct TugboatWindow {
 
 impl TugboatWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Light or dark, following the desktop unless `TUGBOAT_THEME` says.
+        theme::follow_appearance(theme::Appearance::from_env(), window, cx);
         // Child entities are created with `cx.new`. Each owns its own state
         // and can notify on its own; the window holds handles to them.
         let containers = cx.new(ContainersState::new);
@@ -268,6 +270,11 @@ impl TugboatWindow {
             .gap_4()
             .bg(banner_background())
             .text_color(banner_foreground())
+            // On the dark theme's near-black page the banner needs a line
+            // to end at; on the light theme its own black does that.
+            .when(cx.theme().is_dark(), |banner| {
+                banner.border_b_1().border_color(cx.theme().border)
+            })
             // As the title bar: drag to move, double-click to maximise and
             // right-click for the window menu. Under a native title bar the
             // banner is only a header, and the compositor's bar does this.

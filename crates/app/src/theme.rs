@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::{Assets, icon_assets};
-use gpui_kit::component::Theme;
-use gpui_kit::{App, AssetSource, Hsla, Result, SharedString, rgb};
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{App, AssetSource, Hsla, Result, SharedString, Window, WindowAppearance, rgb};
 
 /// The interface font, as the font files name their family.
 pub const UI_FONT: &str = "Inter";
@@ -157,6 +157,78 @@ pub fn init(cx: &mut App) {
     });
 }
 
+/// The environment variable that picks light or dark until Tugboat has a
+/// settings page: `light` or `dark`; anything else follows the desktop.
+pub const THEME_ENV: &str = "TUGBOAT_THEME";
+
+/// Which colours the interface uses. The logs and the terminal stay dark in
+/// either, like a console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    /// Light or dark as the desktop prefers (the XDG portal's
+    /// `color-scheme` on Linux), changing when it does.
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(THEME_ENV).ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("light") => Self::Light,
+            Some(value) if value.eq_ignore_ascii_case("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    /// The mode for a window whose desktop appearance is `desktop`.
+    fn mode(self, desktop: WindowAppearance) -> ThemeMode {
+        match self {
+            Self::Light => ThemeMode::Light,
+            Self::Dark => ThemeMode::Dark,
+            Self::System => match desktop {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+            },
+        }
+    }
+}
+
+/// Use the light or dark theme, as `appearance` and the window's desktop
+/// appearance say, and keep following the desktop while the window is open.
+/// The theme is global, so this one window's observer is enough: every
+/// window is redrawn when it changes.
+pub fn follow_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
+    set_mode(appearance.mode(window.appearance()), cx);
+    if appearance == Appearance::System {
+        window
+            .observe_window_appearance(move |window, cx| {
+                set_mode(appearance.mode(window.appearance()), cx);
+            })
+            .detach();
+    }
+}
+
+fn set_mode(mode: ThemeMode, cx: &mut App) {
+    if Theme::global(cx).mode == mode {
+        return;
+    }
+    // Changing mode loads that mode's registered theme over every field,
+    // fonts included: keep the fonts `init` named.
+    let fonts = {
+        let theme = Theme::global(cx);
+        (theme.font_family.clone(), theme.mono_font_family.clone())
+    };
+    Theme::change(mode, None, cx);
+    Theme::update(cx, |theme| {
+        (theme.font_family, theme.mono_font_family) = fonts;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     /// A font file's family, as font matching reads it (the typographic
@@ -270,5 +342,26 @@ mod tests {
             let loaded = AppAssets.load(&path).ok().flatten();
             assert!(loaded.is_some(), "icon {path} is not embedded");
         }
+    }
+
+    #[test]
+    fn picks_the_appearance_from_the_environment() {
+        use gpui_kit::WindowAppearance;
+        use gpui_kit::component::ThemeMode;
+
+        use super::Appearance;
+
+        assert_eq!(Appearance::parse(Some(" Dark ")), Appearance::Dark);
+        assert_eq!(Appearance::parse(Some("light")), Appearance::Light);
+        assert_eq!(Appearance::parse(Some("blue")), Appearance::System);
+        assert_eq!(Appearance::parse(None), Appearance::System);
+        assert_eq!(
+            Appearance::System.mode(WindowAppearance::VibrantDark),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            Appearance::Light.mode(WindowAppearance::Dark),
+            ThemeMode::Light
+        );
     }
 }
