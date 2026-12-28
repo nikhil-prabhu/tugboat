@@ -41,8 +41,8 @@ pub struct AppearanceSettings {
     pub title_bar: TitleBarSetting,
 }
 
-/// The theme gpui-cn draws with when no file is named: Ghostty's defaults.
-pub const DEFAULT_TERMINAL_THEME: &str = "Ghostty Default";
+/// Tugboat's own dark theme, bundled with it.
+pub const DEFAULT_TERMINAL_THEME: &str = "Tugboat Dark";
 /// In points, as Ghostty measures font sizes. 10 pt is the 13 px the
 /// terminal used before it had a setting.
 pub const DEFAULT_FONT_SIZE: f32 = 10.;

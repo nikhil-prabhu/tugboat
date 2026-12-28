@@ -18,7 +18,7 @@ use gpui_cn::terminal::{TerminalAppearance, TerminalColors};
 use gpui_kit::component::Theme;
 use gpui_kit::{App, Global, Hsla, px, rgb};
 
-use crate::settings::{DEFAULT_TERMINAL_THEME, SettingsStore, TerminalSettings, config_home};
+use crate::settings::{SettingsStore, TerminalSettings, config_home};
 
 /// The Logs tab's colours, taken from the terminal theme.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,6 +212,9 @@ fn resolve_path(path: &str, folder: &Path) -> PathBuf {
 /// then those Ghostty installs.
 pub fn theme_folders() -> Vec<PathBuf> {
     let mut folders = Vec::new();
+    if let Some(folder) = imported_themes_folder() {
+        folders.push(folder);
+    }
     if let Some(config) = config_home() {
         folders.push(config.join("ghostty").join("themes"));
     }
@@ -231,7 +234,50 @@ pub fn theme_folders() -> Vec<PathBuf> {
     folders
 }
 
-/// Every theme's name, "Ghostty Default" first, then A to Z.
+/// gpui-cn's built-in colours, Ghostty's defaults: no file.
+pub const BUILT_IN_THEME: &str = "Ghostty Default";
+
+/// Themes shipped in the binary, so there is a choice without Ghostty.
+/// `assets/terminal-themes/LICENSES.md` has their sources and notices.
+/// A theme file of the same name in a theme folder wins over these.
+const BUNDLED: [(&str, &str); 16] = {
+    macro_rules! theme {
+        ($name:literal) => {
+            (
+                $name,
+                include_str!(concat!("../assets/terminal-themes/", $name)),
+            )
+        };
+    }
+    [
+        theme!("Tugboat Dark"),
+        theme!("Tugboat Light"),
+        theme!("Atom One Dark"),
+        theme!("Atom One Light"),
+        theme!("Catppuccin Frappe"),
+        theme!("Catppuccin Latte"),
+        theme!("Catppuccin Macchiato"),
+        theme!("Catppuccin Mocha"),
+        theme!("Everforest Dark Hard"),
+        theme!("Everforest Light Med"),
+        theme!("GitHub Dark"),
+        theme!("GitHub Light Default"),
+        theme!("Kanagawa Wave"),
+        theme!("Rose Pine"),
+        theme!("Rose Pine Dawn"),
+        theme!("Rose Pine Moon"),
+    ]
+};
+
+/// Listed first, in this order; the rest follow A to Z.
+const PINNED: [&str; 3] = ["Tugboat Dark", "Tugboat Light", BUILT_IN_THEME];
+
+/// Where "Add theme…" copies theme files: `~/.config/tugboat/themes`.
+pub fn imported_themes_folder() -> Option<PathBuf> {
+    config_home().map(|config| config.join("tugboat").join("themes"))
+}
+
+/// Every theme's name, once each: the pinned ones, then A to Z.
 pub fn list_themes(folders: &[PathBuf]) -> Vec<String> {
     let mut names: Vec<String> = folders
         .iter()
@@ -241,35 +287,86 @@ pub fn list_themes(folders: &[PathBuf]) -> Vec<String> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| !name.starts_with('.'))
+        .chain(BUNDLED.iter().map(|(name, _)| (*name).to_owned()))
+        .filter(|name| !PINNED.contains(&name.as_str()))
         .collect();
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
-    names.retain(|name| name != DEFAULT_TERMINAL_THEME);
-    names.insert(0, DEFAULT_TERMINAL_THEME.to_owned());
-    names
+    PINNED
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(names)
+        .collect()
 }
 
-/// A theme file's text by name, or by absolute path as Ghostty allows.
-/// `Ok(None)` for "Ghostty Default", which is no file.
+/// A theme file's text by name, or by absolute path as Ghostty allows:
+/// from the theme folders first, then the bundled themes. `Ok(None)` for
+/// the built-in theme, which is no file.
 fn theme_text(name: &str, folders: &[PathBuf]) -> Result<Option<String>, String> {
-    if name == DEFAULT_TERMINAL_THEME {
+    if name == BUILT_IN_THEME {
         return Ok(None);
     }
     let path = Path::new(name);
     let file = if path.is_absolute() {
         Some(path.to_owned())
     } else if name.contains('/') || name.starts_with('.') {
-        None
+        return Err(format!("Theme “{name}” not found."));
     } else {
         folders
             .iter()
             .map(|folder| folder.join(name))
             .find(|file| file.is_file())
     };
-    let file = file.ok_or_else(|| format!("Theme “{name}” not found."))?;
-    std::fs::read_to_string(&file)
-        .map(Some)
-        .map_err(|error| format!("Couldn't read theme “{name}”: {error}"))
+    match file {
+        Some(file) => std::fs::read_to_string(&file)
+            .map(Some)
+            .map_err(|error| format!("Couldn't read theme “{name}”: {error}")),
+        None => BUNDLED
+            .iter()
+            .find(|(bundled, _)| *bundled == name)
+            .map(|(_, text)| Some((*text).to_owned()))
+            .ok_or_else(|| format!("Theme “{name}” not found.")),
+    }
+}
+
+/// Whether `text` is a Ghostty theme: it parses, and sets a colour.
+fn is_theme(text: &str) -> bool {
+    let sets_a_color = text
+        .lines()
+        .filter_map(config_line)
+        .any(|(key, _)| COLOR_KEYS.contains(&key));
+    sets_a_color && TerminalColors::from_ghostty_theme(text).is_ok()
+}
+
+/// Copy theme files into `folder`, each under its own file name, replacing
+/// one of the same name. Returns the names added and the files refused.
+pub fn import_themes(files: &[PathBuf], folder: &Path) -> (Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut refused = Vec::new();
+    for file in files {
+        let shown = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.starts_with('.') && !PINNED.contains(name));
+        let text = std::fs::read_to_string(file)
+            .ok()
+            .filter(|text| is_theme(text));
+        let (Some(name), Some(text)) = (name, text) else {
+            refused.push(shown);
+            continue;
+        };
+        let written =
+            std::fs::create_dir_all(folder).and_then(|()| std::fs::write(folder.join(name), text));
+        match written {
+            Ok(()) => added.push(name.to_owned()),
+            Err(_) => refused.push(shown),
+        }
+    }
+    (added, refused)
 }
 
 /// The terminals' look, and where it came from.
@@ -482,7 +579,10 @@ mod tests {
         )
         .unwrap();
         let folders = vec![themes.clone()];
-        assert_eq!(list_themes(&folders), [DEFAULT_TERMINAL_THEME, "Mine"]);
+        let names = list_themes(&folders);
+        assert_eq!(names[..3], PINNED);
+        assert!(names.contains(&"Mine".to_owned()));
+        assert!(names.contains(&"Catppuccin Mocha".to_owned()));
 
         let mut settings = TerminalSettings {
             theme: "Mine".to_owned(),
@@ -533,8 +633,46 @@ mod tests {
     }
 
     #[test]
+    fn bundles_themes_and_lets_folders_override_them() {
+        // Every bundled theme parses and names each name once.
+        for (name, text) in BUNDLED {
+            assert!(is_theme(text), "{name}");
+        }
+        let names = list_themes(&[]);
+        assert_eq!(names.len(), BUNDLED.len() + 1);
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+
+        let mocha = theme_text("Catppuccin Mocha", &[]).unwrap().unwrap();
+        assert!(mocha.contains("#1e1e2e"));
+        let themes = folder("override");
+        std::fs::write(themes.join("Catppuccin Mocha"), "background = #000000\n").unwrap();
+        let mine = theme_text("Catppuccin Mocha", std::slice::from_ref(&themes));
+        assert_eq!(mine, Ok(Some("background = #000000\n".to_owned())));
+        let _ = std::fs::remove_dir_all(&themes);
+    }
+
+    #[test]
+    fn imports_only_theme_files() {
+        let from = folder("import-from");
+        let to = folder("import-to").join("themes");
+        std::fs::write(from.join("Mine"), "background = #101010\n").unwrap();
+        std::fs::write(from.join("notes.txt"), "just some text\n").unwrap();
+        std::fs::write(from.join("Tugboat Dark"), "background = #101010\n").unwrap();
+        let files = ["Mine", "notes.txt", "Tugboat Dark", "absent"].map(|name| from.join(name));
+        let (added, refused) = import_themes(&files, &to);
+        assert_eq!(added, ["Mine"]);
+        assert_eq!(refused, ["notes.txt", "Tugboat Dark", "absent"]);
+        assert!(to.join("Mine").is_file());
+        let _ = std::fs::remove_dir_all(&from);
+        let _ = std::fs::remove_dir_all(to.parent().unwrap());
+    }
+
+    #[test]
     fn refuses_theme_names_that_are_paths() {
         assert!(theme_text("../secret", &[]).is_err());
-        assert_eq!(theme_text(DEFAULT_TERMINAL_THEME, &[]), Ok(None));
+        assert_eq!(theme_text(BUILT_IN_THEME, &[]), Ok(None));
     }
 }

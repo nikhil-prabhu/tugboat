@@ -1,0 +1,23 @@
+# Tugboat Light: Tugboat's own theme, under Tugboat's licence (GPL-3.0).
+palette = 0=#24272e
+palette = 1=#c4383f
+palette = 2=#3b8a3a
+palette = 3=#9a6a00
+palette = 4=#2a62c9
+palette = 5=#8a3fb5
+palette = 6=#127f86
+palette = 7=#9ea3ad
+palette = 8=#6b7180
+palette = 9=#d9535a
+palette = 10=#4ea24c
+palette = 11=#b5820c
+palette = 12=#4580e0
+palette = 13=#a35bcc
+palette = 14=#2398a0
+palette = 15=#c9ccd2
+background = #fbfbfa
+foreground = #24272e
+cursor-color = #24272e
+cursor-text = #fbfbfa
+selection-background = #cfe0f7
+selection-foreground = #1b1e24

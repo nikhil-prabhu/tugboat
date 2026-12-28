@@ -8,11 +8,14 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::*;
 
 use crate::decorations::TITLEBAR_ENV;
@@ -20,7 +23,9 @@ use crate::settings::{
     self, DEFAULT_FONT_SIZE, DEFAULT_TERMINAL_THEME, FONT_SIZES, SettingsStore, ThemeSetting,
     TitleBarSetting,
 };
-use crate::terminal_look::{self, TerminalLook, list_themes, theme_folders};
+use crate::terminal_look::{
+    self, TerminalLook, import_themes, imported_themes_folder, list_themes, theme_folders,
+};
 use crate::theme::{MONO_FONT, THEME_ENV};
 
 type ThemeList = SearchableVec<SharedString>;
@@ -28,8 +33,6 @@ type ThemeList = SearchableVec<SharedString>;
 pub struct SettingsPage {
     /// The terminal theme picker, with search: Ghostty installs hundreds.
     theme_picker: Entity<SelectState<ThemeList>>,
-    /// How many themes were found, once the folders have been read.
-    theme_count: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,7 +76,6 @@ impl SettingsPage {
         ];
         let mut page = Self {
             theme_picker,
-            theme_count: None,
             _subscriptions: subscriptions,
         };
         page.load_themes(window, cx);
@@ -88,7 +90,6 @@ impl SettingsPage {
         cx.spawn_in(window, async move |this, cx| {
             let names: Vec<SharedString> = listing.await.into_iter().map(Into::into).collect();
             let _ = this.update_in(cx, |this, window, cx| {
-                this.theme_count = Some(names.len());
                 this.theme_picker.update(cx, |picker, cx| {
                     picker.set_items(SearchableVec::new(names), window, cx);
                 });
@@ -185,7 +186,45 @@ impl SettingsPage {
             .group(SettingGroup::new().items([theme, title_bar]))
     }
 
-    fn terminal_page(&self, cx: &App) -> SettingPage {
+    /// Pick Ghostty theme files and copy them into Tugboat's themes folder,
+    /// then use the first one added.
+    fn add_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = imported_themes_folder() else {
+            window.push_notification(
+                Notification::error("Themes can't be added: no home folder."),
+                cx,
+            );
+            return;
+        };
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(files))) = picked.await else {
+                return;
+            };
+            let (added, refused) = cx
+                .background_executor()
+                .spawn(async move { import_themes(&files, &folder) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !refused.is_empty() {
+                    let message = format!("Not a Ghostty theme: {}", refused.join(", "));
+                    window.push_notification(Notification::error(message), cx);
+                }
+                if let Some(first) = added.first().cloned() {
+                    this.load_themes(window, cx);
+                    settings::update(cx, |settings| settings.terminal.theme = first);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn terminal_page(&self, page: WeakEntity<Self>, cx: &App) -> SettingPage {
         let look = cx.global::<TerminalLook>();
         let ghostty = look.ghostty.clone();
         let ghostty_theme = ghostty
@@ -211,16 +250,30 @@ impl SettingsPage {
         .description("Use the theme and font from ~/.config/ghostty/config.");
 
         let picker = self.theme_picker.clone();
-        let theme_count = self.theme_count;
         let theme = SettingItem::new(
             "Theme",
             SettingField::render(move |_, _, _| {
-                div().w(px(240.)).child(
-                    Select::new(&picker)
-                        .small()
-                        .search_placeholder("Search themes")
-                        .disabled(ghostty_theme),
-                )
+                let page = page.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().w(px(240.)).child(
+                            Select::new(&picker)
+                                .small()
+                                .search_placeholder("Search themes")
+                                .disabled(ghostty_theme),
+                        ),
+                    )
+                    .child(
+                        Button::new("add-theme")
+                            .small()
+                            .outline()
+                            .label("Add")
+                            .disabled(ghostty_theme)
+                            .on_click(move |_, window, cx| {
+                                let _ = page.update(cx, |page, cx| page.add_themes(window, cx));
+                            }),
+                    )
             })
             .on_reset(
                 |cx: &App| {
@@ -236,16 +289,7 @@ impl SettingsPage {
         .disabled(ghostty_theme);
         let theme = described(
             theme,
-            if ghostty_theme {
-                Some(format!("{} (from Ghostty)", look.theme))
-            } else if theme_count == Some(1) {
-                Some(
-                    "No themes found. Install Ghostty, or add themes to ~/.config/ghostty/themes."
-                        .to_owned(),
-                )
-            } else {
-                None
-            },
+            ghostty_theme.then(|| format!("{} (from Ghostty)", look.theme)),
         );
 
         let font_size = SettingItem::new(
@@ -298,6 +342,9 @@ fn preview(cx: &App) -> Div {
         .gap_2()
         .p_3()
         .rounded(cx.theme().radius)
+        // A light theme on the light app theme needs an edge.
+        .border_1()
+        .border_color(cx.theme().border)
         .bg(console.background)
         .text_color(console.foreground)
         .font_family(MONO_FONT)
@@ -388,7 +435,7 @@ impl Render for SettingsPage {
             .child(
                 Settings::new("settings")
                     .page(self.appearance_page())
-                    .page(self.terminal_page(cx)),
+                    .page(self.terminal_page(cx.weak_entity(), cx)),
             )
             .child(
                 div()

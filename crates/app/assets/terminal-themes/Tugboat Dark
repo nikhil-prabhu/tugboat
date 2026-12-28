@@ -1,0 +1,23 @@
+# Tugboat Dark: Tugboat's own theme, under Tugboat's licence (GPL-3.0).
+palette = 0=#1c1f26
+palette = 1=#e5737a
+palette = 2=#8fc98a
+palette = 3=#e3c07b
+palette = 4=#6fa8f0
+palette = 5=#c597e0
+palette = 6=#5fc4c4
+palette = 7=#c8ccd4
+palette = 8=#4a5060
+palette = 9=#f08f95
+palette = 10=#a8dba3
+palette = 11=#f0d49a
+palette = 12=#8dbcf5
+palette = 13=#d6b0ec
+palette = 14=#7fd8d8
+palette = 15=#f2f4f7
+background = #111317
+foreground = #d7dae0
+cursor-color = #e6e8ec
+cursor-text = #111317
+selection-background = #2f3a4d
+selection-foreground = #eef0f4
