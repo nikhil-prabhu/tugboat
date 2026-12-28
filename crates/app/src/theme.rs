@@ -4,7 +4,9 @@ use std::borrow::Cow;
 
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, AssetSource, Hsla, Result, SharedString, Window, WindowAppearance, rgb};
+use gpui_kit::{App, AssetSource, Result, SharedString, Window, WindowAppearance};
+
+use crate::settings::{SettingsStore, ThemeSetting};
 
 /// The interface font, as the font files name their family.
 pub const UI_FONT: &str = "Inter";
@@ -62,41 +64,6 @@ const FONTS: [(&[u8], &str, u16); 8] = [
     ),
 ];
 
-/// The colours of terminal-like output, dark in either app theme: the
-/// terminal's own defaults (Ghostty's palette), which the Logs tab shares.
-pub struct ConsoleColors {
-    pub background: Hsla,
-    pub foreground: Hsla,
-    /// For timestamps and other secondary text.
-    pub muted: Hsla,
-    /// Behind search matches.
-    pub highlight: Hsla,
-    /// The mark beside stderr lines.
-    pub error: Hsla,
-    /// Behind selected text.
-    pub selection: Hsla,
-}
-
-pub fn console_colors() -> ConsoleColors {
-    let colors = gpui_cn::terminal::TerminalColors::default();
-    // gpui-cn does not export its `Rgb` type, but its fields are public.
-    let hsla = |r: u8, g: u8, b: u8| -> Hsla {
-        rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into()
-    };
-    let (fg, bg) = (colors.foreground(), colors.background());
-    let foreground = hsla(fg.0, fg.1, fg.2);
-    ConsoleColors {
-        background: hsla(bg.0, bg.1, bg.2),
-        foreground,
-        muted: foreground.opacity(0.5),
-        // Amber and red that stand out on the dark background.
-        highlight: hsla(0xe5, 0xc0, 0x7b).opacity(0.45),
-        error: hsla(0xe0, 0x6c, 0x75),
-        // A muted blue, distinct from the amber of matches.
-        selection: hsla(0x3e, 0x5f, 0x8a),
-    }
-}
-
 // The icons Tugboat uses beyond the default set that `Assets` embeds. The
 // macro embeds only these SVGs, so the binary does not carry all of Lucide.
 icon_assets!(
@@ -115,7 +82,8 @@ icon_assets!(
         Minimize2,
         Package,
         CloudDownload,
-        Copy
+        Copy,
+        Settings
     ]
 );
 
@@ -157,12 +125,12 @@ pub fn init(cx: &mut App) {
     });
 }
 
-/// The environment variable that picks light or dark until Tugboat has a
-/// settings page: `light` or `dark`; anything else follows the desktop.
+/// The environment variable that overrides the Light or dark setting:
+/// `light`, `dark` or `system`. Handy for testing.
 pub const THEME_ENV: &str = "TUGBOAT_THEME";
 
-/// Which colours the interface uses. The logs and the terminal stay dark in
-/// either, like a console.
+/// Which colours the interface uses. The logs and the terminal use their
+/// own theme, from the terminal settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
     /// Light or dark as the desktop prefers (the XDG portal's
@@ -173,15 +141,25 @@ pub enum Appearance {
 }
 
 impl Appearance {
-    pub fn from_env() -> Self {
+    /// `TUGBOAT_THEME`, when it is set to something it understands.
+    pub fn from_env() -> Option<Self> {
         Self::parse(std::env::var(THEME_ENV).ok().as_deref())
     }
 
-    fn parse(value: Option<&str>) -> Self {
+    fn parse(value: Option<&str>) -> Option<Self> {
         match value.map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("light") => Self::Light,
-            Some(value) if value.eq_ignore_ascii_case("dark") => Self::Dark,
-            _ => Self::System,
+            Some(value) if value.eq_ignore_ascii_case("light") => Some(Self::Light),
+            Some(value) if value.eq_ignore_ascii_case("dark") => Some(Self::Dark),
+            Some(value) if value.eq_ignore_ascii_case("system") => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    fn from_setting(setting: ThemeSetting) -> Self {
+        match setting {
+            ThemeSetting::System => Self::System,
+            ThemeSetting::Light => Self::Light,
+            ThemeSetting::Dark => Self::Dark,
         }
     }
 
@@ -198,24 +176,19 @@ impl Appearance {
     }
 }
 
-/// Use the light or dark theme, as `appearance` and the window's desktop
-/// appearance say, and keep following the desktop while the window is open.
-/// The theme is global, so this one window's observer is enough: every
-/// window is redrawn when it changes.
-pub fn follow_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
-    set_mode(appearance.mode(window.appearance()), cx);
-    if appearance == Appearance::System {
-        window
-            .observe_window_appearance(move |window, cx| {
-                set_mode(appearance.mode(window.appearance()), cx);
-            })
-            .detach();
-    }
+/// Use the light or dark theme that the environment, else the settings,
+/// and the window's desktop appearance call for. Call it again when either
+/// changes. Returns whether the mode changed.
+pub fn apply_appearance(window: &Window, cx: &mut App) -> bool {
+    let appearance = Appearance::from_env().unwrap_or_else(|| {
+        Appearance::from_setting(cx.global::<SettingsStore>().settings.appearance.theme)
+    });
+    set_mode(appearance.mode(window.appearance()), cx)
 }
 
-fn set_mode(mode: ThemeMode, cx: &mut App) {
+fn set_mode(mode: ThemeMode, cx: &mut App) -> bool {
     if Theme::global(cx).mode == mode {
-        return;
+        return false;
     }
     // Changing mode loads that mode's registered theme over every field,
     // fonts included: keep the fonts `init` named.
@@ -227,6 +200,7 @@ fn set_mode(mode: ThemeMode, cx: &mut App) {
     Theme::update(cx, |theme| {
         (theme.font_family, theme.mono_font_family) = fonts;
     });
+    true
 }
 
 #[cfg(test)]
@@ -316,6 +290,7 @@ mod tests {
             IconName::EllipsisVertical,
             IconName::ExternalLink,
             IconName::Copy,
+            IconName::Settings,
             IconName::LoaderCircle,
             IconName::Pause,
             IconName::Play,
@@ -351,10 +326,11 @@ mod tests {
 
         use super::Appearance;
 
-        assert_eq!(Appearance::parse(Some(" Dark ")), Appearance::Dark);
-        assert_eq!(Appearance::parse(Some("light")), Appearance::Light);
-        assert_eq!(Appearance::parse(Some("blue")), Appearance::System);
-        assert_eq!(Appearance::parse(None), Appearance::System);
+        assert_eq!(Appearance::parse(Some(" Dark ")), Some(Appearance::Dark));
+        assert_eq!(Appearance::parse(Some("light")), Some(Appearance::Light));
+        assert_eq!(Appearance::parse(Some("System")), Some(Appearance::System));
+        assert_eq!(Appearance::parse(Some("blue")), None);
+        assert_eq!(Appearance::parse(None), None);
         assert_eq!(
             Appearance::System.mode(WindowAppearance::VibrantDark),
             ThemeMode::Dark

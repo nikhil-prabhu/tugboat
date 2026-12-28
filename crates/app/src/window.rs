@@ -4,6 +4,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, InteractiveElementExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +17,9 @@ use crate::images_page::ImagesPage;
 use crate::networks_page::NetworksPage;
 use crate::notices::Notice;
 use crate::resource_actions::ResourceActions;
+use crate::settings::SettingsStore;
+use crate::settings_page::SettingsPage;
+use crate::terminal_look;
 use crate::terminal_panel::{Dock, PanelRequest, TerminalPanel};
 use crate::theme::{self, MONO_FONT};
 use crate::volumes_page::VolumesPage;
@@ -40,6 +44,7 @@ enum Page {
     Images,
     Volumes,
     Networks,
+    Settings,
 }
 
 /// The root view of the main window.
@@ -56,6 +61,7 @@ pub struct TugboatWindow {
     images_page: Entity<ImagesPage>,
     volumes_page: Entity<VolumesPage>,
     networks_page: Entity<NetworksPage>,
+    settings_page: Entity<SettingsPage>,
     page: Page,
     /// The container whose page is open in place of the list, if any.
     detail: Option<Entity<ContainerDetail>>,
@@ -75,8 +81,24 @@ pub struct TugboatWindow {
 
 impl TugboatWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Light or dark, following the desktop unless `TUGBOAT_THEME` says.
-        theme::follow_appearance(theme::Appearance::from_env(), window, cx);
+        // Light or dark, as the settings (or `TUGBOAT_THEME`) say, following
+        // the desktop for "system". The terminal look can depend on the
+        // mode (a Ghostty `light:…,dark:…` theme), so work it out again.
+        theme::apply_appearance(window, cx);
+        terminal_look::refresh(cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                if theme::apply_appearance(window, cx) {
+                    terminal_look::refresh(cx);
+                }
+            })
+            .detach();
+        cx.observe_global_in::<SettingsStore>(window, |_, window, cx| {
+            theme::apply_appearance(window, cx);
+            terminal_look::refresh(cx);
+        })
+        .detach();
+        let settings_page = cx.new(|cx| SettingsPage::new(window, cx));
         // Child entities are created with `cx.new`. Each owns its own state
         // and can notify on its own; the window holds handles to them.
         let containers = cx.new(ContainersState::new);
@@ -142,6 +164,7 @@ impl TugboatWindow {
             images_page,
             volumes_page,
             networks_page,
+            settings_page,
             page: Page::Containers,
             detail: None,
             terminals,
@@ -306,9 +329,35 @@ impl TugboatWindow {
             .child(div().flex_1())
             .children(self.render_terminals_toggle(cx))
             .child(self.render_engine_status(cx))
+            .child(self.render_settings_button(cx))
             .when(client_decorated, |banner| {
                 banner.child(window_controls(window, &layout.right))
             })
+    }
+
+    /// The gear that opens the Settings page.
+    fn render_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.page == Page::Settings;
+        div()
+            .id("settings")
+            .flex_none()
+            .p_2()
+            .rounded_full()
+            .cursor_pointer()
+            .when(open, |gear| gear.bg(hsla(0., 0., 1., 0.12)))
+            .hover(|style| style.bg(hsla(0., 0., 1., 0.18)))
+            // Keep a press here from starting a window drag.
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)))
+            .tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
+            .child(
+                Icon::new(IconName::Settings)
+                    .size_4()
+                    .text_color(banner_foreground()),
+            )
     }
 
     /// Shows or hides the terminal panel, while it has shells. Hidden, the
@@ -361,6 +410,7 @@ impl TugboatWindow {
             (Page::Images, _) => self.images_page.clone().into_any_element(),
             (Page::Volumes, _) => self.volumes_page.clone().into_any_element(),
             (Page::Networks, _) => self.networks_page.clone().into_any_element(),
+            (Page::Settings, _) => self.settings_page.clone().into_any_element(),
             (Page::Containers, Some(detail)) => detail.clone().into_any_element(),
             (Page::Containers, None) => self.containers_page.clone().into_any_element(),
         };

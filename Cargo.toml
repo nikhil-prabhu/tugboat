@@ -18,5 +18,8 @@ bollard = "0.22"
 # Inter, the interface font, under the SIL Open Font License.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+# The settings file, ~/.config/tugboat/settings.toml.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 
 tugboat-engine = { path = "crates/engine" }

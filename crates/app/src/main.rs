@@ -22,8 +22,11 @@ mod notices;
 mod page_parts;
 mod resource_actions;
 mod runtime;
+mod settings;
+mod settings_page;
 mod stats_history;
 mod stats_view;
+mod terminal_look;
 mod terminal_panel;
 mod terminal_tabs;
 mod theme;
@@ -40,6 +43,8 @@ use std::time::Duration;
 use crate::decorations::TitleBarStyle;
 use crate::exec_source::OpenShells;
 use crate::runtime::Tokio;
+use crate::settings::SettingsStore;
+use crate::terminal_look::TerminalLook;
 use crate::theme::AppAssets;
 use crate::window::TugboatWindow;
 
@@ -82,6 +87,13 @@ fn main() {
             Tokio::init(ctx, handle);
             ctx.set_global(open_shells);
 
+            // The settings file, then the terminals' look from it. The main
+            // window sets light or dark when it opens, and works the look
+            // out again for that mode.
+            ctx.set_global(SettingsStore::load());
+            let look = TerminalLook::load(ctx);
+            ctx.set_global(look);
+
             // GPUI keeps running after its last window closes. Quit when the
             // main window closes, even with the terminal window still open.
             let main_window: Rc<Cell<Option<WindowId>>> = Rc::default();
@@ -93,7 +105,8 @@ fn main() {
             })
             .detach();
 
-            let options = TitleBarStyle::from_env().apply(WindowOptions {
+            let title_bar = ctx.global::<SettingsStore>().settings.appearance.title_bar;
+            let options = TitleBarStyle::choose(title_bar).apply(WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1200.), px(760.)), ctx)),
                 window_min_size: Some(size(px(1080.), px(560.))),
                 // The Wayland app id, which compositors use to match the

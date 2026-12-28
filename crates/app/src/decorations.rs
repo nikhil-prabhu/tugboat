@@ -7,8 +7,10 @@
 
 use gpui_kit::{TitlebarOptions, WindowBackgroundAppearance, WindowDecorations, WindowOptions};
 
-/// The environment variable that picks the title bar until Tugboat has a
-/// settings page: `custom` for Tugboat's own, anything else for native.
+use crate::settings::TitleBarSetting;
+
+/// The environment variable that overrides the Title bar setting: `custom`
+/// for Tugboat's own, `native` for the compositor's. Handy for testing.
 pub const TITLEBAR_ENV: &str = "TUGBOAT_TITLEBAR";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,14 +22,20 @@ pub enum TitleBarStyle {
 }
 
 impl TitleBarStyle {
-    pub fn from_env() -> Self {
-        Self::parse(std::env::var(TITLEBAR_ENV).ok().as_deref())
+    /// `TUGBOAT_TITLEBAR` if it is set to something it understands, else
+    /// the setting.
+    pub fn choose(setting: TitleBarSetting) -> Self {
+        Self::parse(std::env::var(TITLEBAR_ENV).ok().as_deref()).unwrap_or(match setting {
+            TitleBarSetting::Native => Self::Native,
+            TitleBarSetting::Custom => Self::Custom,
+        })
     }
 
-    fn parse(value: Option<&str>) -> Self {
+    fn parse(value: Option<&str>) -> Option<Self> {
         match value.map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("custom") => Self::Custom,
-            _ => Self::Native,
+            Some(value) if value.eq_ignore_ascii_case("custom") => Some(Self::Custom),
+            Some(value) if value.eq_ignore_ascii_case("native") => Some(Self::Native),
+            _ => None,
         }
     }
 
@@ -68,16 +76,16 @@ mod tests {
     use super::TitleBarStyle;
 
     #[test]
-    fn native_unless_custom_is_asked_for() {
-        assert_eq!(TitleBarStyle::parse(None), TitleBarStyle::Native);
-        assert_eq!(TitleBarStyle::parse(Some("native")), TitleBarStyle::Native);
+    fn the_environment_overrides_only_known_values() {
+        assert_eq!(TitleBarStyle::parse(None), None);
         assert_eq!(
-            TitleBarStyle::parse(Some("nonsense")),
-            TitleBarStyle::Native
+            TitleBarStyle::parse(Some("native")),
+            Some(TitleBarStyle::Native)
         );
+        assert_eq!(TitleBarStyle::parse(Some("nonsense")), None);
         assert_eq!(
             TitleBarStyle::parse(Some(" Custom ")),
-            TitleBarStyle::Custom
+            Some(TitleBarStyle::Custom)
         );
     }
 }

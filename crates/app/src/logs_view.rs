@@ -29,7 +29,8 @@ use crate::containers::ContainersState;
 use crate::log_buffer::{LOG_CAP, LogBuffer, Seq, keeps_following, thousands};
 use crate::log_selection::{LogPoint, LogSelection, Mark, Unit, all_text, marks, selected_text};
 use crate::runtime::AbortOnDrop;
-use crate::theme::{ConsoleColors, MONO_FONT, console_colors};
+use crate::terminal_look::{ConsoleColors, TerminalLook};
+use crate::theme::MONO_FONT;
 
 /// How many of the existing lines the tab starts with.
 const INITIAL_LINES: usize = 1_000;
@@ -82,7 +83,7 @@ pub struct LogsView {
     /// Lines arrived since the last draw and were not scrolled to yet.
     just_appended: bool,
     timestamps: bool,
-    /// Dark, like the terminal's, in either app theme.
+    /// The terminal theme's, in either app theme.
     colors: ConsoleColors,
     search: Entity<InputState>,
     stream: Stream,
@@ -115,6 +116,11 @@ impl LogsView {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search the logs"));
         let subscriptions = vec![
+            // The terminal theme colours the logs too.
+            cx.observe_global::<TerminalLook>(|this, cx| {
+                this.colors = cx.global::<TerminalLook>().console;
+                cx.notify();
+            }),
             cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = search.read(cx).value().to_string();
@@ -131,7 +137,7 @@ impl LogsView {
             following: true,
             just_appended: false,
             timestamps: false,
-            colors: console_colors(),
+            colors: cx.global::<TerminalLook>().console,
             search,
             stream: Stream::Ended,
             focus: cx.focus_handle(),
@@ -514,12 +520,16 @@ impl LogsView {
             .selection
             .as_ref()
             .is_some_and(|selection| selection.continues_after(seq));
-        let style = |mark| HighlightStyle {
-            background_color: Some(match mark {
-                Mark::Match => colors.highlight,
-                Mark::Selected => colors.selection,
-            }),
-            ..Default::default()
+        let style = |mark| match mark {
+            Mark::Match => HighlightStyle {
+                background_color: Some(colors.highlight),
+                ..Default::default()
+            },
+            Mark::Selected => HighlightStyle {
+                background_color: Some(colors.selection),
+                color: Some(colors.selection_text),
+                ..Default::default()
+            },
         };
         let ranges: Vec<(Range<usize>, HighlightStyle)> =
             marks(&self.buffer.highlights(&line.text), selected.clone())
@@ -571,7 +581,9 @@ impl LogsView {
                             .flex_none()
                             .mr_3()
                             .text_color(colors.muted)
-                            .when(time_selected, |time| time.bg(colors.selection))
+                            .when(time_selected, |time| {
+                                time.bg(colors.selection).text_color(colors.selection_text)
+                            })
                             .child(time),
                     )
                 })

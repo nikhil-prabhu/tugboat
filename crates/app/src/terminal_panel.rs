@@ -18,6 +18,7 @@ use crate::containers::{Connection, ContainersState};
 use crate::containers_page::notice;
 use crate::exec_source::{DockerExecSource, OpenShells};
 use crate::runtime::Tokio;
+use crate::terminal_look::TerminalLook;
 use crate::terminal_tabs::{SessionEnd, TabId, TabList};
 
 /// Which side of the page the panel sits on.
@@ -54,11 +55,23 @@ pub struct TerminalPanel {
     /// In a window of its own, not docked in the main window.
     popped: bool,
     _containers: Subscription,
+    _look: Subscription,
 }
 
 impl TerminalPanel {
     pub fn new(containers: Entity<ContainersState>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&containers, |this, _, cx| this.containers_changed(cx));
+        // A new terminal theme or font applies to the open shells too.
+        let look = cx.observe_global::<TerminalLook>(|this, cx| {
+            let look = cx.global::<TerminalLook>().clone();
+            for tab in this.tabs.iter_mut() {
+                tab.payload.terminal.update(cx, |terminal, cx| {
+                    terminal.set_colors(look.colors.clone(), cx);
+                    terminal.set_appearance(look.appearance.clone(), cx);
+                });
+            }
+            cx.notify();
+        });
         Self {
             containers,
             tabs: TabList::default(),
@@ -67,6 +80,7 @@ impl TerminalPanel {
             shown: true,
             popped: false,
             _containers: subscription,
+            _look: look,
         }
     }
 }
@@ -143,10 +157,14 @@ impl TerminalPanel {
         );
         // gpui-cn's `Engine` runs Ghostty's parser on its own thread, fed by
         // the source; `TerminalState` holds the frames it produces.
+        let look = cx.global::<TerminalLook>();
+        let config = TerminalConfig::default()
+            .with_colors(look.colors.clone())
+            .with_appearance(look.appearance.clone());
         let terminal = cx.new(|cx| {
             TerminalState::new(
                 TerminalEngine::new(source, EngineOptions::default()),
-                TerminalConfig::default(),
+                config,
                 window,
                 cx,
             )
