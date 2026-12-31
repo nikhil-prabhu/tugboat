@@ -8,6 +8,9 @@ edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
 
+[profile.release]
+strip = true
+
 [workspace.dependencies]
 # gpui-cn 0.9.0 depends on gpui-kit 0.8.1. Do not upgrade gpui-kit, gpui-cn or
 # gpui-component without checking that `cargo tree -d` shows no duplicate
