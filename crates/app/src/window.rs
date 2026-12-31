@@ -116,6 +116,8 @@ pub struct TugboatWindow {
     detail: Option<Entity<ContainerDetail>>,
     /// A container to open once the watch lists it, such as one just run.
     pending_detail: Option<String>,
+    /// Whether the Containers page was told its list is on screen.
+    containers_shown: bool,
     /// Shells in containers, below or beside the page.
     terminals: Entity<TerminalPanel>,
     /// The sizes of the page and the panel, one state per side, so each
@@ -246,6 +248,7 @@ impl TugboatWindow {
             page: Page::Containers,
             detail: None,
             pending_detail: None,
+            containers_shown: false,
             terminals,
             bottom_split: cx.new(|_| ResizableState::default()),
             right_split: cx.new(|_| ResizableState::default()),
@@ -777,6 +780,15 @@ fn window_button(control: WindowButton, maximized: bool) -> Stateful<Div> {
 
 impl Render for TugboatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The Containers page follows its containers' CPU and memory only
+        // while its list is on screen. Checked here, where every change of
+        // page or container page ends up, and passed on when it changes.
+        let shown = self.page == Page::Containers && self.detail.is_none();
+        if shown != self.containers_shown {
+            self.containers_shown = shown;
+            self.containers_page
+                .update(cx, |page, cx| page.set_shown(shown, cx));
+        }
         // `cx.theme()` reads the global theme that gpui-component and gpui-cn
         // share, so this view follows light and dark mode with the widgets.
         let theme = cx.theme();

@@ -6,6 +6,7 @@ mod compose_groups;
 mod container_actions;
 mod container_detail;
 mod container_table;
+mod container_usage;
 mod containers;
 mod containers_page;
 mod create_forms;

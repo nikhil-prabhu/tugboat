@@ -118,7 +118,34 @@ fn cpu_percent(now: &ContainerCpuStats, before: &ContainerCpuStats, cpus: u32) -
     (system > 0).then(|| container as f64 / system as f64 * f64::from(cpus) * 100.)
 }
 
+/// What the engine's machine has for containers to share, as `docker info`
+/// reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineResources {
+    pub cpus: u32,
+    /// Memory in bytes.
+    pub memory: u64,
+}
+
 impl Client {
+    /// The engine machine's CPUs and memory.
+    pub async fn engine_resources(&self) -> Result<EngineResources, RequestError> {
+        let info = self
+            .request(async |engine| engine.docker.info().await)
+            .await?;
+        Ok(EngineResources {
+            cpus: info
+                .ncpu
+                .and_then(|cpus| u32::try_from(cpus).ok())
+                .unwrap_or(1)
+                .max(1),
+            memory: info
+                .mem_total
+                .and_then(|memory| u64::try_from(memory).ok())
+                .unwrap_or_default(),
+        })
+    }
+
     /// Send a sample about every second, until the container stops, which
     /// ends Docker's stream, or `samples` is dropped.
     pub async fn follow_stats(
@@ -235,6 +262,18 @@ mod tests {
         assert_eq!(StatsSample::from_response(&response).cpu_percent, None);
     }
 
+    #[tokio::test]
+    #[ignore = "needs a running Docker Engine"]
+    async fn reports_the_engine_resources() {
+        let resources = Client::new()
+            .engine_resources()
+            .await
+            .expect("engine resources");
+        assert!(resources.cpus >= 1);
+        assert!(resources.memory > 0);
+    }
+
+    /// Needs a running engine.
     #[tokio::test]
     #[ignore = "needs a running Docker Engine"]
     async fn a_running_container_reports_stats() {

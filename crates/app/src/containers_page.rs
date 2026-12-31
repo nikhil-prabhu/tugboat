@@ -26,12 +26,15 @@ use crate::container_table::{
     Col, Filter, ROW_HEIGHT, Sort, SortColumn, created_text, image_chip, is_running, or_dash,
     published_ports, status_dot,
 };
+use crate::container_usage::{ContainerUsage, percent_text};
 use crate::containers::{ActionsFinished, Connection, ContainersState};
 use crate::list_keys::{
     self, CollapseRow, DeleteRow, ExpandRow, ListKeys, Motion, OpenRow, SelectFirst, SelectLast,
     SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleRow, mark_row,
 };
+use crate::log_buffer::thousands;
 use crate::run_container::{self, ContainerStarted};
+use crate::stats_history::bytes;
 use crate::terminal_panel::TerminalPanel;
 use crate::theme::MONO_FONT;
 
@@ -60,6 +63,9 @@ pub struct ContainersPage {
     checked: HashSet<String>,
     /// The list's focus, scroll position and cursor row.
     keys: ListKeys,
+    /// Each running container's CPU and memory, followed while the list
+    /// is on screen.
+    usage: Entity<ContainerUsage>,
 }
 
 impl ContainersPage {
@@ -114,6 +120,8 @@ impl ContainersPage {
         .detach();
 
         let keys = ListKeys::watched(window, cx);
+        let usage = cx.new(|cx| ContainerUsage::new(containers.clone(), cx));
+        cx.observe(&usage, |_, _, cx| cx.notify()).detach();
         let mut page = Self {
             containers,
             terminals,
@@ -124,9 +132,17 @@ impl ContainersPage {
             sort: Sort::default(),
             checked: HashSet::new(),
             keys,
+            usage,
         };
         page.refresh_rows(cx);
         page
+    }
+
+    /// The window says whether the list is on screen: its containers' use
+    /// is followed only then.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.usage
+            .update(cx, |usage, cx| usage.set_shown(shown, cx));
     }
 
     /// Recompute the visible rows. Call it whenever the list or the filter
@@ -395,6 +411,7 @@ impl ContainersPage {
             .child(
                 h_flex()
                     .gap_2()
+                    .children(self.render_usage(cx))
                     .child(count(
                         running,
                         "running",
@@ -413,6 +430,66 @@ impl ContainersPage {
                             .into_any_element(),
                     )),
             )
+    }
+
+    /// All running containers' CPU and memory together, as Docker Desktop
+    /// shows them: out of the engine machine's CPUs and memory.
+    fn render_usage(&self, cx: &App) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let totals = self.usage.read(cx).totals();
+        let figure = |id: &'static str, value: String, label: String, tip: String| {
+            h_flex()
+                .id(id)
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+                .child(div().text_color(theme.muted_foreground).child(label))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .into_any_element()
+        };
+        let Some(totals) = totals else {
+            return vec![
+                figure("cpu-total", "…".into(), "CPU".into(), "Measuring…".into()),
+                figure(
+                    "memory-total",
+                    "…".into(),
+                    "memory".into(),
+                    "Measuring…".into(),
+                ),
+            ];
+        };
+        let cpu_limit = thousands(totals.cpus as usize * 100);
+        let cpu = figure(
+            "cpu-total",
+            percent_text(totals.cpu_percent),
+            format!("CPU of {cpu_limit}%"),
+            format!(
+                "All running containers together. Each CPU counts 100%: {} CPUs make {cpu_limit}%.",
+                totals.cpus
+            ),
+        );
+        let memory_label = match totals.memory_total {
+            0 => "memory".to_owned(),
+            total => format!("memory of {}", bytes(total as f64)),
+        };
+        let memory = figure(
+            "memory-total",
+            bytes(totals.memory_used as f64),
+            memory_label,
+            "All running containers together, without page cache the kernel can reclaim, as \
+             docker stats counts it."
+                .to_owned(),
+        );
+        vec![cpu, memory]
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -740,6 +817,18 @@ impl ContainersPage {
             )
             .child(Col::Created.cell())
             .child(
+                Col::Cpu.cell().child(
+                    self.render_cpu(
+                        project
+                            .members
+                            .iter()
+                            .filter_map(|&ix| list.get(ix))
+                            .map(|c| c.id.as_str()),
+                        cx,
+                    ),
+                ),
+            )
+            .child(
                 Col::Actions
                     .cell()
                     .id(("project-actions-cell", row_ix))
@@ -753,6 +842,32 @@ impl ContainersPage {
                     )),
             );
         Some(row.into_any_element())
+    }
+
+    /// The CPU use of a container, or of a project's containers together:
+    /// a dash when none runs, an ellipsis until the first rate is in.
+    fn render_cpu<'a>(&self, ids: impl Iterator<Item = &'a str>, cx: &App) -> Div {
+        let usage = self.usage.read(cx);
+        let (mut total, mut any, mut waiting) = (0., false, false);
+        for id in ids {
+            if let Some(percent) = usage.cpu_percent(id) {
+                total += percent;
+                any = true;
+            } else if usage.is_waiting(id) {
+                waiting = true;
+            }
+        }
+        let text = match (any, waiting) {
+            (true, _) => percent_text(total),
+            (false, true) => "…".to_owned(),
+            (false, false) => "—".to_owned(),
+        };
+        div()
+            .truncate()
+            .font_family(MONO_FONT)
+            .text_sm()
+            .when(!any, |cell| cell.text_color(cx.theme().muted_foreground))
+            .child(text)
     }
 
     fn render_container_row(
@@ -877,6 +992,11 @@ impl ContainersPage {
                 Col::Created
                     .cell()
                     .child(div().text_color(muted).child(created_text(&container, now))),
+            )
+            .child(
+                Col::Cpu
+                    .cell()
+                    .child(self.render_cpu(std::iter::once(container.id.as_str()), cx)),
             )
             // gpui-component's buttons do not stop their clicks, so a click
             // on one would also open the container's page: stop it here,

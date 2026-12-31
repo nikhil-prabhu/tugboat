@@ -66,11 +66,12 @@ pub enum Col {
     Ports,
     Status,
     Created,
+    Cpu,
     Actions,
 }
 
 impl Col {
-    pub const ALL: [Col; 8] = [
+    pub const ALL: [Col; 9] = [
         Col::Check,
         Col::Name,
         Col::Id,
@@ -78,6 +79,7 @@ impl Col {
         Col::Ports,
         Col::Status,
         Col::Created,
+        Col::Cpu,
         Col::Actions,
     ];
 
@@ -90,6 +92,7 @@ impl Col {
             Col::Ports => "Port(s)",
             Col::Status => "Status",
             Col::Created => "Created",
+            Col::Cpu => "CPU %",
             Col::Actions => "Actions",
         }
     }
@@ -107,6 +110,7 @@ impl Col {
             Col::Ports => (110., 1.5, 70.),
             Col::Status => (150., 2., 80.),
             Col::Created => (90., 0., 80.),
+            Col::Cpu => (80., 0., 72.),
             // Four small icon buttons.
             Col::Actions => (136., 0., 136.),
         };
